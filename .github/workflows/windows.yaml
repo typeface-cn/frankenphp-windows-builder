@@ -359,7 +359,7 @@ jobs:
           gh release view "$env:RELEASE_TAG" --repo "${{ github.repository }}" *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create "$env:RELEASE_TAG" --repo "${{ github.repository }}" `
-              --title "$env:RELEASE_TAG" --notes "FrankenPHP $env:FRANKENPHP_REF built with PHP $env:PHP_VERSION_RESOLVED (Windows x64)"
+              --title "$env:RELEASE_TAG" --notes "FrankenPHP $env:FRANKENPHP_REF built (Windows x64)"
           }
           gh release upload "$env:RELEASE_TAG" "$env:ZIP_PATH" --repo "${{ github.repository }}" --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
