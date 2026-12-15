@@ -1,0 +1,366 @@
+# 在 GitHub Actions 上，用 php/frankenphp 源码 + PHP 8.5（Windows 官方 ZTS 构建）
+# 编译 FrankenPHP v1.14.1 for Windows x64
+#
+# 放到仓库的 .github/workflows/windows.yaml 即可（必须在这个路径，否则 Actions 不会识别）
+# 触发方式：Actions 页面手动 Run workflow（可改版本），或推送 v*.*.* tag
+#
+# 原理说明（与上游 php/frankenphp 官方 Windows CI 一致）：
+#   1. 拉取 frankenphp 源码；Go(cgo) 负责编译 Go 部分和 FrankenPHP 的 C 扩展
+#   2. PHP 不在此编译，而是下载 PHP 官方 Windows ZTS 构建（php8ts.lib / php8embed.lib）
+#      + devel pack（头文件），静态链接进 frankenphp.exe
+#   3. brotli / pthreads 通过 vcpkg 提供，watcher（热重载）用官方编译好的 msvc 包
+
+name: Build FrankenPHP for Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      frankenphp_ref:
+        description: "FrankenPHP 源码 ref（tag / 分支 / commit）"
+        type: string
+        default: "v1.14.1"
+      php_version:
+        description: "PHP for Windows 版本，如 8.5.13；latest 表示最新 8.5.x"
+        type: string
+        default: "8.5.13"
+      release_tag:
+        description: "可选：构建完成后上传到本仓库的某个 Release tag（留空则只产出 artifact）"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Release 上传需要写权限；只跑 artifact 时可改成 contents: read
+permissions:
+  contents: write
+
+env:
+  CC: clang
+  CXX: clang++
+  CGO_ENABLED: "1"
+  GOTOOLCHAIN: local
+  # 与官方一致：精简 Caddy 内置存储/数据库模块
+  GOFLAGS: "-tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
+  PHP_BASE_URL: "https://windows.php.net/downloads/releases"
+  FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.1' }}
+  PHP_VERSION_WANT: ${{ inputs.php_version || '8.5.13' }}
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ env.PHP_VERSION_WANT }}-x86_64
+
+jobs:
+  build:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout FrankenPHP sources
+        uses: actions/checkout@v4
+        with:
+          repository: php/frankenphp
+          ref: ${{ env.FRANKENPHP_REF }}
+          path: frankenphp
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure Git
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          # go.mod 里 go 指令是下限，官方 CI 用 1.27 构建
+          go-version: "1.27"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            frankenphp/go.sum
+            frankenphp/caddy/go.sum
+
+      - name: Resolve FrankenPHP version
+        id: version
+        shell: bash
+        run: |
+          ref="${FRANKENPHP_REF}"
+          if [[ "$ref" == v* ]]; then version="${ref#v}"; else version="$ref"; fi
+          if [[ ! "$version" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid frankenphp_ref: $ref"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # 跑 vcpkg 之前先把 vcpkg 仓库对齐 vcpkg.json 里的 baseline，
+      # 否则 runner 预装的 vcpkg 版本太旧，brotli/pthreads 的 port 脚本会对不上
+      - name: Sync vcpkg with baseline
+        working-directory: frankenphp
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --quiet origin $baseline
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout --quiet $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install vcpkg libraries (brotli, pthreads)
+        working-directory: frankenphp
+        shell: pwsh
+        run: vcpkg install
+
+      - name: Download watcher
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = gh release list --repo e-dant/watcher --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName'
+          Write-Host "watcher: $tag"
+          gh release download $tag --repo e-dant/watcher --pattern "*x86_64-pc-windows-msvc.tar" -O watcher.tar
+          tar -xf watcher.tar -C $env:GITHUB_WORKSPACE
+          Rename-Item -Path "$env:GITHUB_WORKSPACE\x86_64-pc-windows-msvc" -NewName "watcher"
+
+      # 下载 PHP 8.5 的 Windows x64 运行时包 + devel pack（含 php8embed.lib / php8ts.lib / 头文件）
+      - name: Download PHP for Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $page = Invoke-WebRequest -Uri "$env:PHP_BASE_URL/"
+          # 形如 php-8.5.13-Win32-vs17-x64.zip，重打包版本会带 -1 之类的后缀
+          $pattern = '^php-(\d+)\.(\d+)\.(\d+)(?:-(\d+))?-Win32-(vs\d+)-x64\.zip$'
+
+          $candidates = foreach ($href in $page.Links.Href) {
+            $leaf = ($href -split '/')[-1]   # 兼容相对链接与绝对链接
+            if ($leaf -match $pattern) {
+              $build = 0
+              if ($Matches[4]) { $build = [int]$Matches[4] }
+              [pscustomobject]@{
+                Name  = $leaf
+                Major = [int]$Matches[1]
+                Minor = [int]$Matches[2]
+                Patch = [int]$Matches[3]
+                Build = $build
+                Vs    = $Matches[5]
+              }
+            }
+          }
+          if (-not $candidates) { throw "no PHP zip found at $env:PHP_BASE_URL/" }
+
+          $want = $env:PHP_VERSION_WANT
+          if ($want -eq 'latest') {
+            $picked = $candidates | Where-Object { $_.Major -eq 8 -and $_.Minor -eq 5 } |
+                      Sort-Object Minor, Patch, Build | Select-Object -Last 1
+          } elseif ($want -match '^\d+\.\d+\.\d+$') {
+            $picked = $candidates | Where-Object { "$($_.Major).$($_.Minor).$($_.Patch)" -eq $want } |
+                      Sort-Object Build | Select-Object -Last 1
+          } else {
+            throw "php_version 只支持 8.5.x 形式的完整版本号或 latest，收到：$want"
+          }
+          if (-not $picked) { throw "PHP $want not found at $env:PHP_BASE_URL/" }
+
+          $ver = "$($picked.Major).$($picked.Minor).$($picked.Patch)"
+          $suffix = if ($picked.Build -gt 0) { "-$($picked.Build)" } else { "" }
+          $phpZip = "php-$ver$suffix-Win32-$($picked.Vs)-x64.zip"
+          $develZip = "php-devel-pack-$ver$suffix-Win32-$($picked.Vs)-x64.zip"
+          Write-Host "PHP: $phpZip"
+
+          $phpBin = Join-Path $env:GITHUB_WORKSPACE "php"
+          $develRoot = Join-Path $env:GITHUB_WORKSPACE "php-devel"
+          New-Item -ItemType Directory -Force -Path $phpBin, $develRoot | Out-Null
+
+          Invoke-WebRequest -Uri "$env:PHP_BASE_URL/$phpZip" -OutFile "$env:TEMP\php.zip"
+          Expand-Archive -Path "$env:TEMP\php.zip" -DestinationPath $phpBin -Force
+
+          Invoke-WebRequest -Uri "$env:PHP_BASE_URL/$develZip" -OutFile "$env:TEMP\php-devel.zip"
+          Expand-Archive -Path "$env:TEMP\php-devel.zip" -DestinationPath $develRoot -Force
+          $phpDevel = (Get-ChildItem $develRoot -Directory | Select-Object -First 1).FullName
+
+          foreach ($f in @("$phpBin\php8embed.lib", "$phpDevel\lib\php8ts.lib", "$phpDevel\include\main\php.h")) {
+            if (-not (Test-Path $f)) { throw "missing PHP artifact: $f" }
+          }
+
+          "PHP_BIN=$phpBin" >> $env:GITHUB_ENV
+          "PHP_DEVEL=$phpDevel" >> $env:GITHUB_ENV
+          "PHP_VERSION_RESOLVED=$ver" >> $env:GITHUB_ENV
+
+      # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
+      # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉
+      - name: Strip LTCG CLI objects from php8embed.lib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
+          $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
+          if (-not (Test-Path $llvmAr)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter llvm-ar.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $llvmAr = $found.FullName }
+          }
+          if (-not (Test-Path $llvmAr)) { throw "llvm-ar not found" }
+
+          $members = @(& $llvmAr t $embed | Where-Object { $_ -match '(\\|/)sapi(\\|/)cli(\\|/).*\.obj$' })
+          if ($members.Count -gt 0) {
+            Write-Host "removing $($members.Count) objects"
+            & $llvmAr d $embed @members
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "nothing to strip"
+          }
+
+      # PHP 8.5 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
+      # 而 frankenphp.c 在 Windows + ZTS 下也会定义同一个符号（它假设 PHP 只引用不定义），
+      # 于是 lld-link 报 duplicate symbol: _tsrm_ls_cache。
+      # 这里先用 llvm-nm 看 php8embed.lib 到底定义没定义，再决定是否去掉 frankenphp 那份定义。
+      - name: Reconcile _tsrm_ls_cache definition
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
+
+          $nm = "C:\Program Files\LLVM\bin\llvm-nm.exe"
+          if (-not (Test-Path $nm)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter llvm-nm.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $nm = $found.FullName }
+          }
+
+          $definedByPhp = $null
+          if (Test-Path $nm) {
+            $out = & $nm --defined-only $embed 2>$null
+            if ($LASTEXITCODE -eq 0 -and $out) {
+              $definedByPhp = @($out | Select-String -SimpleMatch '_tsrm_ls_cache').Count -gt 0
+            }
+          }
+          if ($null -eq $definedByPhp) {
+            # 兜底：已知 PHP 8.5.x 的 embed SAPI 自己定义该符号，8.6+ 改为由宿主二进制提供
+            $definedByPhp = ([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.6.0")
+            Write-Host "llvm-nm unavailable, guessing by PHP version: $definedByPhp"
+          }
+          Write-Host "_tsrm_ls_cache defined by php8embed.lib: $definedByPhp"
+
+          if ($definedByPhp) {
+            $src = Join-Path $env:GITHUB_WORKSPACE "frankenphp\frankenphp.c"
+            $text = [System.IO.File]::ReadAllText($src)
+            $patched = $text -replace '(?m)^TSRMLS_MAIN_CACHE_DEFINE\(\)[ \t]*\r?$', 'TSRMLS_MAIN_CACHE_EXTERN() /* patched: 定义已在 php8embed.lib(php_embed.obj) 里 */'
+            if ($patched -eq $text) { throw "patch point TSRMLS_MAIN_CACHE_DEFINE() not found in frankenphp.c" }
+            [System.IO.File]::WriteAllText($src, $patched)
+            Write-Host "frankenphp.c patched: dropped its own _tsrm_ls_cache definition"
+          }
+
+      - name: Configure build environment
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows"
+          $watcherRoot = Join-Path $env:GITHUB_WORKSPACE "watcher"
+
+          foreach ($p in @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\bin"
+          )) { if (Test-Path $p) { $p >> $env:GITHUB_PATH } }
+          "$vcpkgRoot\bin" >> $env:GITHUB_PATH
+          $watcherRoot >> $env:GITHUB_PATH
+          $env:PHP_BIN >> $env:GITHUB_PATH
+
+          "PKG_CONFIG_PATH=$vcpkgRoot\lib\pkgconfig" >> $env:GITHUB_ENV
+
+          $ver = "${{ steps.version.outputs.version }}"
+          $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
+                    "-I$env:PHP_DEVEL\include -I$env:PHP_DEVEL\include\main " +
+                    "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext"
+          "CGO_CFLAGS=$cflags" >> $env:GITHUB_ENV
+
+          $ldflags = "-L$vcpkgRoot\lib -lbrotlienc -L$watcherRoot -llibwatcher-c " +
+                     "-L$env:PHP_BIN -L$env:PHP_DEVEL\lib -lphp8ts -lphp8embed"
+          "CGO_LDFLAGS=$ldflags" >> $env:GITHUB_ENV
+
+      - name: Build frankenphp.exe
+        working-directory: frankenphp\caddy\frankenphp
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $php = $env:PHP_VERSION_RESOLVED
+          New-Item -ItemType Directory -Force -Path $env:DIST | Out-Null
+
+          $ldflags = "-extldflags=-fuse-ld=lld " +
+                     "-X 'github.com/caddyserver/caddy/v2.CustomVersion=FrankenPHP $ver PHP $php Caddy' " +
+                     "-X 'github.com/caddyserver/caddy/v2.CustomBinaryName=frankenphp' " +
+                     "-X 'github.com/caddyserver/caddy/v2/modules/caddyhttp.ServerHeader=FrankenPHP Caddy'"
+
+          go build -ldflags="$ldflags" -o "$env:DIST\frankenphp.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:DIST "frankenphp.exe"
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 真正跑一次 PHP，确认 PHP 核心（php8ts.dll）可用
+          & $exe php-cli -n -r "echo 'PHP ' . PHP_VERSION . ' OK', PHP_EOL;"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = $env:DIST
+          $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows\bin"
+
+          # 1) 整份 PHP 8.5 的 Windows 发行包一起放进去：php8ts.dll、ext\、php.ini-*、php.exe、
+          #    dev\php8ts.lib、extras\ …（官方 frankenphp-windows-x86_64.zip 就是这么组成的）
+          Copy-Item -Path (Join-Path $env:PHP_BIN "*") -Destination $dist -Recurse -Force
+
+          # 2) 用自己的依赖覆盖 PHP 自带的同名文件：
+          #    brotli 必须用 vcpkg 这个版本，才和 frankenphp.exe 的导入表匹配
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "watcher\libwatcher-c.dll") (Join-Path $dist "libwatcher-c.dll") -Force
+          foreach ($dll in @("brotlienc.dll", "brotlidec.dll", "brotlicommon.dll", "pthreadVC3.dll")) {
+            Copy-Item (Join-Path $vcpkgBin $dll) (Join-Path $dist $dll) -Force
+          }
+
+          # 3) 关键文件校验
+          foreach ($f in @("frankenphp.exe", "php8ts.dll", "php.ini-development", "ext\php_curl.dll", "dev\php8ts.lib")) {
+            if (-not (Test-Path (Join-Path $dist $f))) { throw "missing in dist: $f" }
+          }
+
+          # 4) 把构建期目录从 PATH 里摘掉再跑一次，证明这个目录可以独立拷到别的机器上用
+          $watcherRoot = Join-Path $env:GITHUB_WORKSPACE "watcher"
+          $env:PATH = (($env:PATH -split ';') | Where-Object {
+            $_ -and $_ -ne $env:PHP_BIN -and $_ -ne $vcpkgBin -and $_ -ne $watcherRoot
+          }) -join ';'
+
+          & (Join-Path $dist "frankenphp.exe") php-cli -n -r "echo 'packaged PHP ' . PHP_VERSION, PHP_EOL;"
+          if ($LASTEXITCODE -ne 0) { throw "packaged frankenphp.exe not self-contained (exit $LASTEXITCODE)" }
+
+          $stat = Get-ChildItem $dist -Recurse -File | Measure-Object -Property Length -Sum
+          Write-Host ("dist: {0} files, {1:N1} MB" -f $stat.Count, ($stat.Sum / 1MB))
+
+          $zip = "$dist.zip"
+          Compress-Archive -Path "$dist\*" -DestinationPath $zip -Force
+          "ZIP_PATH=$zip" >> $env:GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frankenphp-windows-php${{ env.PHP_VERSION_WANT }}-x86_64
+          path: ${{ env.DIST }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload to GitHub Release
+        if: env.RELEASE_TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$env:RELEASE_TAG" --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:RELEASE_TAG" --repo "${{ github.repository }}" `
+              --title "$env:RELEASE_TAG" --notes "FrankenPHP $env:FRANKENPHP_REF built with PHP $env:PHP_VERSION_RESOLVED (Windows x64)"
+          }
+          gh release upload "$env:RELEASE_TAG" "$env:ZIP_PATH" --repo "${{ github.repository }}" --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+#（注：内容由AI生成）
