@@ -50,7 +50,7 @@ env:
   FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.1' }}
   PHP_VERSION_WANT: ${{ inputs.php_version || '8.5.13' }}
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
-  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ env.PHP_VERSION_WANT }}-x86_64
+  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ inputs.php_version || '8.5.13' }}-x86_64
 
 jobs:
   build:
