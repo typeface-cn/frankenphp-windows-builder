@@ -270,6 +270,9 @@ jobs:
           $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
                     "-I$env:PHP_DEVEL\include -I$env:PHP_DEVEL\include\main " +
                     "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext"
+          if ($env:PHP_VERSION_RESOLVED.StartsWith("8.3.")) {
+            $cflags = "-include intrin.h " + $cflags
+          }
           "CGO_CFLAGS=$cflags" >> $env:GITHUB_ENV
 
           $ldflags = "-L$vcpkgRoot\lib -lbrotlienc -L$watcherRoot -llibwatcher-c " +
