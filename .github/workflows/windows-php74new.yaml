@@ -7,7 +7,7 @@
 #   1) 拉 php-7.4.33 源码（php.net 的 distributios tarball）
 #   2) 打 Debian bullseye LTS 的 7.4.33-1+deb11u12 安全补丁（115 个里跳过 1 个与下面重复的，实打 114 个）
 #   2b) 补 PHP2Shell（CVE-2026-109618/109619）：Debian 没给 7.4 回补，用 PHP 官方 EOL 分支的最小源码回补
-#   3) 下载 php-sdk 的 vc15 x64 构建依赖（37 个包，解压成 deps\{include,lib,bin}）
+#   3) 下载 php-sdk 的 vc15 x64 构建依赖（36 个包，解压成 deps\{include,lib,bin}）
 #   4) 用 MSVC（优先 v141 / vc15）buildconf + configure + nmake 编出 php7ts.dll / php7embed.lib / php.exe / ext\*.dll
 #   5) frankenphp 用 clang 链接这份“自家编的 PHP”，最后组装 + 加固 + 打包
 #
@@ -43,7 +43,7 @@
 #   * 仍然存在的残余风险（OpenSSL 1.1.1s、未编入的扩展、2026-08 之后的新 CVE）写进包内 SECURITY-NOTES.txt；
 #   * 另外保留 r6 的攻击面收敛（删 CGI/phpdbg/Apache SAPI/com_dotnet）+ 强化 php.ini。
 
-name: Build FrankenPHP for Windows (PHP 7.4) new
+name: Build FrankenPHP for Windows (PHP 7.4new)
 
 on:
   workflow_dispatch:
@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r8 - SOURCE BUILD: php-7.4.33.tar.gz + Debian 7.4.33-1+deb11u12 patches (skip duplicated 0056) + PHP2Shell backport 712e60f9edfd (CVE-2026-109618/109619) + vc15 deps + MSVC build of php7ts/php7embed; frankenphp 7.4 compat patches / hardening / packaging kept from r6"
+          Write-Host "windows-php74.yaml rev r9 - SOURCE BUILD: php-7.4.33 + Debian u12 patches (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps (real layout assertions, libzip zipconf fixup) + no-php-sdk configure (buildconf.js SDK check removed) + shared/static extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -182,6 +182,22 @@ jobs:
           $src = Join-Path $work "php-7.4.33"
           if (-not (Test-Path (Join-Path $src "buildconf.bat"))) { throw "php-src 解包失败: $src" }
           # configure 默认去 ..\deps 找依赖，所以 deps 必须与 php-7.4.33 同级
+          #
+          # buildconf 生成的 configure.js 末尾会无条件调 check_binary_tools_sdk()，
+          # 它跑 `phpsdk_version`（只有 php-sdk-binary-tools 才提供）并要求 "PHP SDK 2.x"，
+          # 我们不走 php-sdk、只有一份自备 deps，这里直接把那一行从 buildconf.js 里去掉，
+          # 否则 configure 一启动就 ERROR("Incompatible binary tools version")。
+          $bc = Join-Path $src "win32\build\buildconf.js"
+          $bt = [System.IO.File]::ReadAllText($bc)
+          $call = 'C.WriteLine("check_binary_tools_sdk();");'
+          if ($bt.Contains($call)) {
+            [System.IO.File]::WriteAllText($bc, $bt.Replace($call, '/* patched: 不装 php-sdk bin tools，跳过 phpsdk_version 版本检查 */'))
+            Write-Host "buildconf.js: 去掉 check_binary_tools_sdk()（本构建不用 php-sdk）"
+          } else {
+            Write-Host "::warning::buildconf.js 里没有 check_binary_tools_sdk()，PHP 构建脚本可能变了"
+          }
+          if (-not (Get-Command cscript.exe -ErrorAction SilentlyContinue)) { throw "cscript.exe 不可用，PHP 的 buildconf 跑不了" }
+
           "PHP_SRC=$src" >> $env:GITHUB_ENV
           "PHP_VERSION_RESOLVED=7.4.33" >> $env:GITHUB_ENV
           Write-Host "php-src: $src"
@@ -676,7 +692,7 @@ jobs:
             ForEach-Object { Write-Host ("  types.go:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
       # PHP 官方 Windows 构建依赖（vc15 = VS2017 v141，7.4 官方包就是这套）。
-      # 列表取自 php-sdk 的 packages-7.4-vc15-x64-stable.txt（37 个包），每个 zip 根下都是 bin/ include/ lib/，
+      # 列表取自 php-sdk 的 packages-7.4-vc15-x64-stable.txt（36 个包），每个 zip 根下都是 bin/ include/ lib/，
       # 直接合并解压成 deps\{include,lib,bin}；configure 默认会去 ..\deps 找。
       - name: Download PHP build dependencies (vc15 x64)
         shell: pwsh
@@ -696,9 +712,32 @@ jobs:
             Expand-Archive -Path $zip -DestinationPath $deps -Force
           }
 
-          foreach ($f in @("include\zlib.h", "include\libxml\parser.h", "include\curl\curl.h", "include\openssl\ssl.h", "lib\libxml2.lib", "lib\libcurl.lib")) {
+          # 官方 deps 的实际布局（逐个 zip 核对过）：
+          #   libxml2 的公共头在 include\libxml2\libxml\，不是 include\libxml\；
+          #   libpng 在 include\libpng16\，freetype 在 include\freetype2\，X11 在 include\X11\；
+          #   pgsql 在 include\libpq\；sqlite3 的库名带 lib 前缀（libsqlite3_a.lib）。
+          $need = @(
+            "include\zlib.h", "include\libxml2\libxml\parser.h", "include\libxml2\libxml\tree.h",
+            "include\curl\curl.h", "include\openssl\ssl.h", "include\libpng16\png.h",
+            "include\freetype2\ft2build.h", "include\X11\xpm.h", "include\unicode\utf.h",
+            "include\sodium.h", "include\oniguruma.h", "include\libpq\libpq-fe.h",
+            "include\sqlite3.h", "include\bzlib.h", "include\zip.h", "include\zipconf.h",
+            "lib\libxml2_a.lib", "lib\libcurl_a.lib", "lib\libssl.lib", "lib\libcrypto.lib",
+            "lib\libjpeg_a.lib", "lib\freetype_a.lib", "lib\libpng.lib", "lib\libxpm_a.lib",
+            "lib\icuuc.lib", "lib\icuin.lib", "lib\icudt.lib", "lib\libsodium.lib",
+            "lib\onig_a.lib", "lib\libpq.lib", "lib\libsqlite3_a.lib", "lib\libbz2_a.lib",
+            "lib\libzip_a.lib", "lib\zlib_a.lib"
+          )
+          foreach ($f in $need) {
             if (-not (Test-Path (Join-Path $deps $f))) { throw "deps 不完整，缺 $f" }
           }
+
+          # libzip 的 zipconf.h：官方包放在 include\，而 ext/zip/config.w32 只在
+          # deps\lib\libzip\include 下找它 —— 补一份，否则 --enable-zip 会被静默关掉。
+          $zipInc = Join-Path $deps "lib\libzip\include"
+          New-Item -ItemType Directory -Force -Path $zipInc | Out-Null
+          Copy-Item (Join-Path $deps "include\zipconf.h") $zipInc -Force
+          Write-Host "zipconf.h -> lib\libzip\include（ext/zip 的 config.w32 需要这个位置）"
           "PHP_DEPS=$deps" >> $env:GITHUB_ENV
           Write-Host ("deps 顶层条目: {0}" -f (Get-ChildItem $deps).Count)
 
@@ -742,13 +781,18 @@ jobs:
             & cmd /c "buildconf.bat" 2>&1 | ForEach-Object { Write-Host $_ }
             if (-not (Test-Path (Join-Path $src "configure.bat"))) { throw "buildconf 没生成 configure.bat" }
 
+            # 关键：php.ini 里 extension=php_xxx.dll 的那批必须编成 shared，否则包里没有对应 dll，
+            # 启动时一片 "Unable to load dynamic library"；反过来 soap/sockets/zip 编成静态
+            # （php.ini 不加载它们，但函数可用，和官方包行为一致）。
             $cfgArgs = @(
               "--enable-cli", "--enable-embed", "--enable-zts", "--disable-cgi",
-              "--enable-mbstring", "--enable-intl", "--enable-exif", "--enable-fileinfo",
-              "--enable-opcache", "--enable-sockets", "--enable-soap", "--enable-zip", "--with-bz2",
-              "--with-curl", "--with-openssl", "--with-gd", "--with-sodium",
-              "--with-mysqli", "--with-pdo-mysql",
-              "--with-sqlite3", "--with-pdo-sqlite", "--with-pgsql", "--with-pdo-pgsql"
+              "--enable-mbstring=shared", "--enable-mbregex",
+              "--enable-intl=shared", "--enable-exif=shared", "--enable-fileinfo=shared",
+              "--enable-opcache=shared", "--enable-sockets", "--enable-soap", "--enable-zip",
+              "--with-bz2=shared", "--with-curl=shared", "--with-openssl=shared", "--with-gd=shared",
+              "--with-sodium=shared", "--with-mysqli=shared", "--with-pdo-mysql=shared",
+              "--with-sqlite3=shared", "--with-pdo-sqlite=shared",
+              "--with-pgsql=shared", "--with-pdo-pgsql=shared"
             ) -join " "
             Write-Host "configure $cfgArgs"
             & cmd /c "configure.bat $cfgArgs" 2>&1 | ForEach-Object { Write-Host $_ }
@@ -760,12 +804,47 @@ jobs:
 
           # ---- 校验产物 ----
           $out = Join-Path $src "x64\Release_TS"
-          foreach ($f in @("php.exe", "php7ts.dll", "php7ts.lib", "php7embed.lib")) {
+          if (-not (Test-Path $out)) {
+            $out = Get-ChildItem -Path $src -Recurse -Directory -Filter "Release_TS" |
+                     Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $out) { throw "找不到 Release_TS 输出目录（nmake 可能没真的编）" }
+            Write-Host "输出目录: $out"
+          }
+          foreach ($f in @("php.exe", "php7ts.dll")) {
             if (-not (Test-Path (Join-Path $out $f))) { throw "编译产物缺 $f（$out）" }
           }
-          $extDlls = @(Get-ChildItem (Join-Path $out "ext") -Filter *.dll -ErrorAction SilentlyContinue)
-          Write-Host "ext dll: $($extDlls.Count) 个"
-          if ($extDlls.Count -lt 5) { throw "扩展 dll 太少（$($extDlls.Count)），configure 可能没生效" }
+
+          # 导入库位置随 7.4 的构建略有差异（根目录或 dev\），统一找出来并归位到 dev\
+          $dev = Join-Path $out "dev"
+          New-Item -ItemType Directory -Force -Path $dev | Out-Null
+          foreach ($lib in @("php7ts.lib", "php7embed.lib")) {
+            $have = @((Join-Path $out $lib), (Join-Path $dev $lib)) | Where-Object { Test-Path $_ } |
+                    Select-Object -First 1
+            if (-not $have) {
+              $have = (Get-ChildItem -Path $src -Recurse -Filter $lib -ErrorAction SilentlyContinue |
+                       Select-Object -First 1).FullName
+            }
+            if (-not $have) { throw "找不到导入库 $lib（php7ts.dll 有但 .lib 没生成？）" }
+            foreach ($dst in @((Join-Path $out $lib), (Join-Path $dev $lib))) {
+              if ((Resolve-Path $have).Path -ne $dst) { Copy-Item $have $dst -Force }
+            }
+            Write-Host "导入库 $lib <- $have"
+          }
+
+          # 7.4 的 ext dll 有时直接落在构建根目录，统一挪进 ext\
+          $extDir = Join-Path $out "ext"
+          New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+          $loose = @(Get-ChildItem $out -File -Filter "php_*.dll" -ErrorAction SilentlyContinue)
+          if ($loose.Count -gt 0) {
+            $loose | ForEach-Object { Move-Item $_.FullName (Join-Path $extDir $_.Name) -Force }
+            Write-Host "把 $($loose.Count) 个 ext dll 从构建根目录移到 ext\"
+          }
+          $extDlls = @(Get-ChildItem $extDir -Filter *.dll -ErrorAction SilentlyContinue)
+          Write-Host ("ext dll: {0} 个 -> {1}" -f $extDlls.Count, (($extDlls | ForEach-Object { $_.Name }) -join ", "))
+          if ($extDlls.Count -lt 10) { throw "扩展 dll 太少（$($extDlls.Count)），configure 没把 shared 扩展编出来" }
+          foreach ($want in @("php_curl.dll", "php_openssl.dll", "php_mbstring.dll", "php_gd2.dll", "php_intl.dll", "php_opcache.dll")) {
+            if (-not (Test-Path (Join-Path $extDir $want))) { throw "缺 $want：php.ini 会加载它，编不出来就别打包" }
+          }
 
           "PHP_BIN=$out" >> $env:GITHUB_ENV
 
@@ -1200,7 +1279,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $asset = "$env:DIST.zip"
-          $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-x86_64.zip"
+          $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-new-x86_64.zip"
           Copy-Item $asset (Join-Path $env:TEMP $name) -Force
           gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
