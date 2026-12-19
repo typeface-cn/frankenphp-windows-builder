@@ -10,18 +10,16 @@
 #      + devel pack（头文件），静态链接进 frankenphp.exe
 #   3. brotli / pthreads 通过 vcpkg 提供，watcher（热重载）用官方编译好的 msvc 包
 #
-# 版本差异提醒（都已在下面各步骤里处理，不需要改）：
+# 版本差异提醒（下面各步骤已处理，不需要改）：
 #   * PHP 8.3 的 devel pack 是 vs16（VS2019）构建，8.4/8.5 是 vs17；脚本按页面上的实际文件名匹配。
-#   * PHP 8.3 头文件对 clang 是“故意排除”的：Zend/zend_portability.h 里写的是
-#         #if defined(ZEND_WIN32) && !defined(__clang__)
-#         #include <intrin.h>
-#         #endif
-#     也就是用 clang 编译时压根不引入 intrin.h；而 Zend/zend_call_stack.h 又直接调用
-#     MSVC 内建函数 _AddressOfReturnAddress()。MSVC 允许隐式声明所以官方 CI 没事，
-#     clang（默认 C17）会直接报 implicit-function-declaration 而终止。
-#     PHP 8.4 起该文件自己带了 #ifdef _MSC_VER / #include <intrin.h>，所以 8.4/8.5 正常。
-#     本工作流用 “Patch PHP headers for clang” 一步，按上游 8.4 的写法把 include 补进
-#     zend_call_stack.h（只影响本地解包出来的 devel pack，不改 frankenphp 源码）。
+#   * PHP 8.3 的头文件对 clang 有“刻意排除”，而本工作流用的正是 clang，共两处，PHP 8.4 起都已修掉：
+#       1) Zend/zend_portability.h 的 `#if defined(ZEND_WIN32) && !defined(__clang__) → include <intrin.h>`
+#          让 clang 拿不到 intrin.h，而 Zend/zend_call_stack.h 直接调用 _AddressOfReturnAddress()
+#          → 编译期 error: call to undeclared library function。
+#       2) Zend/zend_portability.h 的 `ZEND_FASTCALL` 只在非 clang 时是 __vectorcall，
+#          clang 下退化成空宏 → 引用未修饰符号 zend_hash_destroy，
+#          而 php8ts.lib 里只有 vectorcall 修饰名 zend_hash_destroy@@8 → 链接期成片 undefined symbol。
+#     “Patch PHP headers for clang” 一步按 PHP 8.4 的写法把这两处补上（只改本地解开的 devel pack）。
 
 name: Build FrankenPHP for Windows
 
@@ -75,7 +73,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r3 - includes PHP 8.3 clang/intrin.h fix (step: Patch PHP headers for clang)"
+          Write-Host "windows.yaml rev r4 - PHP 8.3 clang fixes: intrin.h + ZEND_FASTCALL(__vectorcall)"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -204,23 +202,33 @@ jobs:
           "PHP_DEVEL=$phpDevel" >> $env:GITHUB_ENV
           "PHP_VERSION_RESOLVED=$ver" >> $env:GITHUB_ENV
 
-      # PHP 8.3 的 Zend/zend_call_stack.h 在 ZEND_WIN32 下直接调用 MSVC 内建函数 _AddressOfReturnAddress()，
-      # 而 Zend/zend_portability.h 里写的是 `#if defined(ZEND_WIN32) && !defined(__clang__) #include <intrin.h>`，
-      # 也就是 clang 编译时根本不引入 intrin.h → 函数没有声明 → clang（默认 C17）直接报错：
-      #   error: call to undeclared library function '_AddressOfReturnAddress'
-      # MSVC 允许隐式函数声明，所以官方 CI 一直没暴露这个问题；PHP 8.4 起头文件自带 include，故 8.4/8.5 正常。
-      # 这里按上游 8.4 的写法给本地解包出来的 devel pack 补上 include（不改 frankenphp 源码）。
+      # PHP 8.3 的头文件对 clang 有“刻意排除”，MSVC 下都能过、clang 下必挂，共两处，全部按 PHP 8.4 的写法补：
+      #
+      #  (1) Zend/zend_portability.h:  `#if defined(ZEND_WIN32) && !defined(__clang__)` → clang 下不引入 intrin.h，
+      #      而 Zend/zend_call_stack.h 直接调用 MSVC 内建函数 _AddressOfReturnAddress()，
+      #      于是 clang（默认 C17）报：error: call to undeclared library function '_AddressOfReturnAddress'。
+      #      修法（8.4 已这么做）：让 zend_call_stack.h 自己 include <intrin.h>。
+      #
+      #  (2) Zend/zend_portability.h:  `ZEND_FASTCALL` 只在“非 clang”时定义为 __vectorcall，
+      #      clang 下退化成空宏，所有 ZEND_API 函数的调用变成未修饰名 zend_hash_destroy；
+      #      而 php8ts.lib（php8ts.dll 的导入库）里只有 vectorcall 修饰名 zend_hash_destroy@@8，
+      #      于是链接期报一大片：undefined symbol: __declspec(dllimport) zend_hash_destroy / _emalloc ...
+      #      修法（8.4 已去掉 !defined(__clang__)，8.5 干脆只判 _MSC_VER）：clang 也用 __vectorcall。
+      #
+      # 两个补丁都只改本地解包出来的 devel pack 头文件，不动 frankenphp 源码，且幂等。
       - name: Patch PHP headers for clang
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = [version]$env:PHP_VERSION_RESOLVED
+
+          # ---------- (1) zend_call_stack.h：补 <intrin.h> ----------
           $h = Join-Path $env:PHP_DEVEL "include\Zend\zend_call_stack.h"
           if (-not (Test-Path $h)) { throw "not found: $h" }
 
           $text = [System.IO.File]::ReadAllText($h)
           if ($text -match '<intrin\.h>') {
-            Write-Host "zend_call_stack.h 已包含 intrin.h（PHP $ver），跳过补丁"
+            Write-Host "zend_call_stack.h 已包含 intrin.h（PHP $ver），跳过"
           } elseif ($ver -lt [version]"8.4.0") {
             $lines = @([System.IO.File]::ReadAllLines($h))
             $anchor = $lines | Where-Object { $_ -match '^\s*#\s*include\s+"zend_portability\.h"' } | Select-Object -First 1
@@ -237,14 +245,30 @@ jobs:
               if ($l -eq $anchor) { foreach ($b in $block) { $out.Add($b) } }
             }
             [System.IO.File]::WriteAllText($h, (($out -join "`r`n") + "`r`n"))
-            Write-Host "patched $h (+3 lines)"
+            Write-Host "patched zend_call_stack.h (+3 lines: intrin.h)"
           } else {
-            Write-Host "PHP $ver >= 8.4，头文件自带 intrin.h，跳过补丁"
+            Write-Host "PHP $ver >= 8.4，头文件自带 intrin.h，跳过"
+          }
+
+          # ---------- (2) zend_portability.h：ZEND_FASTCALL 让 clang 也用 __vectorcall ----------
+          $p = Join-Path $env:PHP_DEVEL "include\Zend\zend_portability.h"
+          if (-not (Test-Path $p)) { throw "not found: $p" }
+
+          $pt = [System.IO.File]::ReadAllText($p)
+          # 只在“8.4 之前的写法”上动手；8.4/8.5 的头文件里没有这个子串，天然跳过
+          $old = '_MSC_VER >= 1800 && !defined(__clang__)'
+          if ($pt.Contains($old)) {
+            [System.IO.File]::WriteAllText($p, $pt.Replace($old, '_MSC_VER >= 1800'))
+            Write-Host "patched zend_portability.h: ZEND_FASTCALL -> __vectorcall (clang 也生效)"
+          } else {
+            Write-Host "zend_portability.h 的 ZEND_FASTCALL 无需补丁"
           }
 
           # 自证：把关键行打进日志，方便确认补丁真的写进去了
           Select-String -Path $h -Pattern 'intrin\.h|_AddressOfReturnAddress' |
             ForEach-Object { Write-Host ("  zend_call_stack.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $p -Pattern 'define ZEND_FASTCALL' |
+            ForEach-Object { Write-Host ("  zend_portability.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
       # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
       # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
@@ -327,14 +351,8 @@ jobs:
 
           "PKG_CONFIG_PATH=$vcpkgRoot\lib\pkgconfig" >> $env:GITHUB_ENV
 
-          # === PHP 8.3 专属修正 ===
-          # Zend/zend_call_stack.h 在 ZEND_WIN32 下直接调用 _AddressOfReturnAddress()（MSVC 内建函数），
-          # 但 PHP 8.3 的 zend_portability.h 只在“非 clang”时才 include <intrin.h>，
-          # 所以 clang 编译时该函数没有任何声明，默认 C17 下直接报错：
-          #   error: call to undeclared library function '_AddressOfReturnAddress'
-          # 上游 PHP 8.4 的修法就是让 zend_call_stack.h 自己 include <intrin.h>；
-          # 这里用 “Patch PHP headers for clang” 步骤对本地 devel pack 做了同样的补丁。
-          # （不在这里用 -include 硬塞，避免把 PHP 有意对 clang 屏蔽的头文件强拉进来。）
+          # 关于 PHP 8.3 的两处 clang 兼容问题（intrin.h、ZEND_FASTCALL），见 “Patch PHP headers for clang” 步骤，
+          # 那边已经把 devel pack 的头文件改成和 PHP 8.4 一致，这里不需要额外的编译参数。
           $ver = "${{ steps.version.outputs.version }}"
           $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
                     "-I$env:PHP_DEVEL\include -I$env:PHP_DEVEL\include\main " +
