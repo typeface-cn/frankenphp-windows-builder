@@ -1,5 +1,5 @@
 # 在 GitHub Actions 上，用 php/frankenphp 源码 + PHP 官方 Windows ZTS 构建
-# 编译 FrankenPHP for Windows x64（PHP 8.3 / 8.4 / 8.5 均可）
+# 编译 FrankenPHP for Windows x64（PHP 8.1 / 8.2 / 8.3 / 8.4 / 8.5 均可）
 #
 # 放到仓库的 .github/workflows/windows.yaml 即可（必须在这个路径，否则 Actions 不会识别）
 # 触发方式：Actions 页面手动 Run workflow（可改版本），或推送 v*.*.* tag
@@ -21,6 +21,9 @@
 #          而 php8ts.lib 里只有 vectorcall 修饰名 zend_hash_destroy@@8 → 链接期成片 undefined symbol。
 #          （8.2 / 8.3 都会踩）
 #     “Patch PHP headers for clang” 一步按 PHP 8.4 的写法补齐，缺哪个补哪个（8.2 只补第 2 处）。
+#   * PHP 8.1 还多一层：frankenphp v1.14.x 的 C 层本身只覆盖 8.2+（8.2 才有的 zend_atomic_bool、
+#     ZEND_HASH_MAP_FOREACH_PTR，以及 php_module_startup 的参数个数），
+#     “Patch FrankenPHP sources for PHP 8.1” 一步在 < 8.2 时给源码加三处兼容补丁，>= 8.2 直接跳过。
 
 name: Build FrankenPHP for Windows
 
@@ -74,7 +77,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r5 - PHP 8.2/8.3 clang fixes: intrin.h (8.3 only) + ZEND_FASTCALL(__vectorcall)"
+          Write-Host "windows.yaml rev r6 - PHP 8.1/8.2/8.3 clang fixes: intrin.h (8.3 only) + ZEND_FASTCALL(__vectorcall) + 8.1 source shims"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -276,6 +279,89 @@ jobs:
           }
           Select-String -Path $p -Pattern 'define ZEND_FASTCALL' |
             ForEach-Object { Write-Host ("  zend_portability.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      # PHP 8.1 兼容：frankenphp v1.14.x 的 C 层实际只覆盖 PHP 8.2+，8.1 上还差三处，全部在这里补齐
+      # （>= 8.2 直接跳过，不改任何源码）。三处都是 8.2 才引入的东西：
+      #   a) frankenphp.h 的 `#else` 分支无条件 include <Zend/zend_atomic.h>，该头文件 8.2 才有；
+      #      而 8.1 的 EG(vm_interrupt) / EG(timed_out) 还是普通 bool，所以 < 8.2 改用 bool 版 shim。
+      #   b) frankenphp.c 用了 ZEND_HASH_MAP_FOREACH_PTR，8.2 才有；8.1 退回 ZEND_HASH_FOREACH_PTR。
+      #   c) php_module_startup() 在 8.1 是 3 参（sf, modules, num_additional_modules），8.2 起才是 2 参；
+      #      frankenphp.c 按 2 参调用，8.1 下必须补 count，且必须是 1（为 0 时模块根本不会被注册）。
+      - name: Patch FrankenPHP sources for PHP 8.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = [version]$env:PHP_VERSION_RESOLVED
+          if ($ver -ge [version]"8.2.0") {
+            Write-Host "PHP $ver >= 8.2，frankenphp v1.14.x 原生支持，跳过 8.1 源码补丁"
+            exit 0
+          }
+
+          $repo = Join-Path $env:GITHUB_WORKSPACE "frankenphp"
+          $h = Join-Path $repo "frankenphp.h"
+          $c = Join-Path $repo "frankenphp.c"
+          foreach ($f in @($h, $c)) {
+            if (-not (Test-Path $f)) { throw "not found: $f" }
+          }
+
+          # ---------- (a) frankenphp.h：< 8.2 用 bool 代替 zend_atomic_bool ----------
+          $ht = [System.IO.File]::ReadAllText($h)
+          if ($ht.Contains('frankenphp_php81_shim')) {
+            Write-Host "frankenphp.h 已含 8.1 shim，跳过"
+          } else {
+            $nl = if ($ht.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $anchor = '#if PHP_VERSION_ID >= 80700' + $nl + 'typedef atomic_bool frankenphp_atomic_bool;'
+            if (-not $ht.Contains($anchor)) {
+              throw "anchor not found in frankenphp.h (expect '#if PHP_VERSION_ID >= 80700' + 'typedef atomic_bool ...')"
+            }
+            $shim = @(
+              '/* frankenphp_php81_shim: PHP 8.1 及更早没有 Zend/zend_atomic.h，',
+              ' * 此时 EG(vm_interrupt) / EG(timed_out) 就是普通 bool，直接用 bool 顶上 */',
+              '#if PHP_VERSION_ID < 80200',
+              'typedef bool frankenphp_atomic_bool;',
+              '#define frankenphp_atomic_bool_load(obj) (*(obj))',
+              '#define frankenphp_atomic_bool_store(obj, desired) ((void)(*(obj) = (desired)))',
+              '#elif PHP_VERSION_ID >= 80700',
+              'typedef atomic_bool frankenphp_atomic_bool;'
+            ) -join $nl
+            $ht = $ht.Replace($anchor, $shim)
+
+            # (b)(c) 两个兼容宏追加到文件末尾（>= 8.2 时展开为空，不影响现有版本）
+            $tail = @(
+              '',
+              '/* frankenphp_php81_shim: PHP 8.1 兼容（由 CI 追加） */',
+              '#if PHP_VERSION_ID < 80200',
+              '# include <Zend/zend_hash.h>',
+              '# ifndef ZEND_HASH_MAP_FOREACH_PTR',
+              '#  define ZEND_HASH_MAP_FOREACH_PTR(ht, _ptr) ZEND_HASH_FOREACH_PTR(ht, _ptr)',
+              '# endif',
+              '# define PHP_MODULE_STARTUP_EXTRA_ARG , 1',
+              '#else',
+              '# define PHP_MODULE_STARTUP_EXTRA_ARG',
+              '#endif'
+            ) -join $nl
+            [System.IO.File]::WriteAllText($h, $ht + $nl + $tail + $nl)
+            Write-Host "patched frankenphp.h: bool atomic shim + ZEND_HASH_MAP_FOREACH_PTR + PHP_MODULE_STARTUP_EXTRA_ARG"
+          }
+
+          # ---------- (c) frankenphp.c：给 php_module_startup 补 count 参数 ----------
+          $ct = [System.IO.File]::ReadAllText($c)
+          $call = 'php_module_startup(sapi_module, &frankenphp_module)'
+          if ($ct.Contains('PHP_MODULE_STARTUP_EXTRA_ARG')) {
+            Write-Host "frankenphp.c 已补过，跳过"
+          } elseif ($ct.Contains($call)) {
+            $ct = $ct.Replace($call, 'php_module_startup(sapi_module, &frankenphp_module PHP_MODULE_STARTUP_EXTRA_ARG)')
+            [System.IO.File]::WriteAllText($c, $ct)
+            Write-Host "patched frankenphp.c: php_module_startup(..., 1)"
+          } else {
+            throw "call site '$call' not found in frankenphp.c"
+          }
+
+          # 自证：把补丁后的关键行打进日志
+          Select-String -Path $h -Pattern 'frankenphp_php81_shim|define PHP_MODULE_STARTUP_EXTRA_ARG|define frankenphp_atomic_bool' |
+            ForEach-Object { Write-Host ("  frankenphp.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $c -Pattern 'php_module_startup' |
+            ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
       # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
       # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
