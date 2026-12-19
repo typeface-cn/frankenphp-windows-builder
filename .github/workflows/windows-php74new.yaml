@@ -890,11 +890,14 @@ jobs:
             Expand-Archive -Path $zip -DestinationPath $tmp -Force
           }
 
-          # 头文件：sdk\include
-          $ociH = Get-ChildItem (Join-Path $tmp "instantclient_*\sdk\include") -Filter "oci.h" -File -ErrorAction SilentlyContinue |
-                  Select-Object -First 1
-          if (-not $ociH) { $ociH = Get-ChildItem $tmp -Recurse -Filter "oci.h" -File | Select-Object -First 1 }
-          if (-not $ociH) { throw "Instant Client SDK 里没找到 oci.h" }
+          # 头文件：sdk\include（用递归 + FullName 正则定位，别在 -Path 里混通配符，pwsh 上不可靠）
+          $ociH = Get-ChildItem $tmp -Recurse -Filter "oci.h" -File |
+                  Where-Object { $_.FullName -match '\\sdk\\include\\oci\.h$' } | Select-Object -First 1
+          if (-not $ociH) {
+            Write-Host "解压目录一览："
+            Get-ChildItem $tmp -Recurse -Directory | Select-Object -First 20 | ForEach-Object { Write-Host ("  " + $_.FullName.Substring($tmp.Length + 1)) }
+            throw "Instant Client SDK 里没找到 sdk\include\oci.h"
+          }
           foreach ($d in $incDirs) {
             Get-ChildItem $ociH.Directory -File -Filter *.h | ForEach-Object { Copy-Item $_.FullName $d -Force }
           }
@@ -902,9 +905,12 @@ jobs:
           # 导入库：必须取 sdk\lib\msvc（!<arch> 格式）。
           # SDK 里还有 sdk\lib\bc（Borland 格式），随手按名字递归取会先命中它，
           # link.exe 会报 "oci.lib : fatal error LNK1136: invalid or corrupt file"。
-          $msvcLib = Get-ChildItem (Join-Path $tmp "instantclient_*\sdk\lib\msvc") -Filter "oci.lib" -File -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-          if (-not $msvcLib) { throw "找不到 sdk\lib\msvc\oci.lib（19.33 SDK 布局可能变了）" }
+          $msvcLib = Get-ChildItem $tmp -Recurse -Filter "oci.lib" -File |
+                     Where-Object { $_.FullName -match '\\sdk\\lib\\msvc\\oci\.lib$' } | Select-Object -First 1
+          if (-not $msvcLib) {
+            Get-ChildItem $tmp -Recurse -Filter "oci.lib" -File | ForEach-Object { Write-Host ("  oci.lib 候选: " + $_.FullName + " (" + $_.Length + " 字节)") }
+            throw "找不到 sdk\lib\msvc\oci.lib（19.33 SDK 布局可能变了）"
+          }
           $magic = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($msvcLib.FullName)[0..7])
           if ($magic -ne "!<arch>`n") { throw "oci.lib 不是 MSVC 归档（头 8 字节 = '$magic'），可能取到了 Borland 那份" }
           foreach ($d in $libDirs) {
