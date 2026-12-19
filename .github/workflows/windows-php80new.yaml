@@ -26,8 +26,8 @@
 #   2. 官方 8.0 包的扩展是 39 个 dll 而不是 40：xmlrpc 在 8.0 已移出核心（进 PECL），
 #      gd2 改名为 gd，oci8 从 12c 换成 19c（php_oci8_19.dll）—— “41 个扩展”在 8.0 上就是
 #      39 个 ext dll + dev\php8ts.lib = 40 个条目，断言按官方 8.0 zip 的实际清单逐个核；
-#   3. frankenphp v1.14.x 的 C 层只覆盖 8.2+，8.0 还差“8.1 缺的那些”+“8.0 独有的那些”，
-#      两个补丁步骤（PHP 8.1 / PHP 8.0）从 windows.yaml 原样搬来，8.0 下两组都会生效；
+#   3. frankenphp v1.14.x 的 C 层只覆盖 8.2+，8.0 上编译缺 9 处（4 处 “8.2 以下通用” + 5 处 “8.0 独有”），
+#      已合并成一个补丁步骤 “Patch FrankenPHP sources for PHP 8.0” 全部补齐（没有单独的 8.1 步骤）；
 #   4. 8.0.30 已经自带 PHP2Shell 的前两处修复（OOM 直接 _exit、multipart 只收两个头 + part 上限），
 #      只差“请求收尾清 EG 错误/异常状态”这一处，见 “Backport PHP2Shell” 一步。
 #
@@ -99,7 +99,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php80.yaml rev r2 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.1/8.0 compat patches + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows-php80.yaml rev r4 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.0 source-compat (single step, 9 hunks: <8.2 shims + 8.0-only) + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -514,26 +514,40 @@ jobs:
           Select-String -Path $zt -Pattern 'stdbool' |
             ForEach-Object { Write-Host ("  zend_types.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
-      # PHP 8.1 兼容：frankenphp v1.14.x 的 C 层实际只覆盖 PHP 8.2+，8.1 上还差四处，全部在这里补齐
-      # （>= 8.2 直接跳过，不改任何源码）。四处都是 8.2 才引入的东西：
-      #   a) frankenphp.h 的 `#else` 分支无条件 include <Zend/zend_atomic.h>，该头文件 8.2 才有；
-      #      而 8.1 的 EG(vm_interrupt) / EG(timed_out) 还是普通 bool，所以 < 8.2 改用 bool 版 shim。
-      #   b) frankenphp.c 用了 ZEND_HASH_MAP_FOREACH_PTR，8.2 才有；8.1 退回 ZEND_HASH_FOREACH_PTR。
-      #   c) php_module_startup() 在 8.1 是 3 参（sf, modules, num_additional_modules），8.2 起才是 2 参；
-      #      frankenphp.c 按 2 参调用，8.1 下必须补 count，且必须是 1（为 0 时模块根本不会被注册）。
-      #   d) types.c 用 ht->arPacked[index] 取 packed 数组元素；8.2 起 packed 数组才只存 zval，
-      #      8.1 及更早仍然存整条 Bucket（24 字节/元素），zval 在 arData[index].val。
-      #      注意不能写成 (zval*)ht->arData + index —— 步长会按 16 算，取到的是错位数据。
-      - name: Patch FrankenPHP sources for PHP 8.1
+      # frankenphp v1.14.x 的 C 层只覆盖 PHP 8.2+；在 8.0.30 上编译一共差 9 处，全部在这一个步骤里补齐
+      # （原来拆成 “PHP 8.1” / “PHP 8.0” 两步，逻辑上是 “8.2 以下都要补的 4 处” + “8.0 独有的 5 处”，
+      #  本工作流只编 8.0.30，合并且去掉版本分支，改完不再有 8.1 那一步）。
+      #  A. 8.2 以下都要补的 4 处（8.2 才引入的东西）：
+      #    a) frankenphp.h 的 `#else` 分支无条件 include <Zend/zend_atomic.h>，该头文件 8.2 才有；
+      #       而 8.1 及更早的 EG(vm_interrupt) / EG(timed_out) 还是普通 bool，所以 < 8.2 改用 bool 版 shim。
+      #    b) frankenphp.c 用了 ZEND_HASH_MAP_FOREACH_PTR，8.2 才有；< 8.2 退回 ZEND_HASH_FOREACH_PTR。
+      #    c) php_module_startup() 在 8.1 及更早是 3 参（sf, modules, num_additional_modules），8.2 起才是 2 参；
+      #       frankenphp.c 按 2 参调用，必须补 count，且必须是 1（为 0 时模块根本不会被注册）。
+      #    d) types.c 用 ht->arPacked[index] 取 packed 数组元素；8.2 起 packed 数组才只存 zval，
+      #       8.1 及更早仍然存整条 Bucket（24 字节/元素），zval 在 arData[index].val。
+      #       注意不能写成 (zval*)ht->arData + index —— 步长会按 16 算，取到的是错位数据。
+      #  B. 8.0 比 8.1 又缺的 5 处：
+      #    e) TSRM.h 的 TSRMLS_MAIN_CACHE_EXTERN()/DEFINE() 是 8.1 才有的（8.0 只有 TSRMLS_CACHE_*），
+      #       而 frankenphp.c 里那行会被后面 “Reconcile” 步骤改成 EXTERN 形式 → 8.0 下是未定义标识符
+      #       （报错长得像语法错：frankenphp.c:77:1 type specifier missing）。php8embed.lib 里 D 段已定义
+      #       _tsrm_ls_cache，所以只需要一个 extern 声明。
+      #    f) Zend\GracefulExit 异常类是 8.1 引入的 → 8.0 下 zend_is_graceful_exit() 不存在，垫一个恒 false。
+      #    g) _ENV/_SERVER/_REQUEST 在 8.1 里是 interned 常量 ZEND_STR_AUTOGLOBAL_*，8.0 没有；
+      #       改用 zend_string_equals_literal 按内容比较（8.1+ 仍是原来的指针比较）。
+      #    h) zend_string_init_existing_interned() 与 3 参的 zend_interned_strings_set_request_storage_handlers
+      #       都是 8.1 才有；8.0 的 setter 只收 2 参，worker 线程里改为返回普通字符串（不写 interned 表，
+      #       避免长驻进程无限增长）。
+      #    i) zend_stream_open() 在 8.0 是 2 参（filename, handle），且 zend_file_handle.filename 在 8.0 还是
+      #       const char *（8.1 起才改成 zend_string *）；zend_file_handle.primary_script 也是 8.1 才有。
+      - name: Patch FrankenPHP sources for PHP 8.0
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = [version]$env:PHP_VERSION_RESOLVED
-          if ($ver -ge [version]"8.2.0") {
-            Write-Host "PHP $ver >= 8.2，frankenphp v1.14.x 原生支持，跳过 8.1 源码补丁"
-            exit 0
+          # 本文件只编 8.0.x：下面 9 处补丁都是按 8.0.30 的源码锚点写的，版本对不上就别硬套
+          if ($ver -lt [version]"8.0.0" -or $ver -ge [version]"8.1.0") {
+            throw "本工作流只编 PHP 8.0.x（当前 $ver）；8.1+ 请用 windows.yaml，那里是 $ver 原生支持"
           }
-
           $repo = Join-Path $env:GITHUB_WORKSPACE "frankenphp"
           $h = Join-Path $repo "frankenphp.h"
           $c = Join-Path $repo "frankenphp.c"
@@ -544,8 +558,8 @@ jobs:
 
           # ---------- (a) frankenphp.h：< 8.2 用 bool 代替 zend_atomic_bool ----------
           $ht = [System.IO.File]::ReadAllText($h)
-          if ($ht.Contains('frankenphp_php81_shim')) {
-            Write-Host "frankenphp.h 已含 8.1 shim，跳过"
+          if ($ht.Contains('frankenphp_legacy_shim')) {
+            Write-Host "frankenphp.h 已含 legacy shim，跳过"
           } else {
             $nl = if ($ht.Contains("`r`n")) { "`r`n" } else { "`n" }
             $anchor = '#if PHP_VERSION_ID >= 80700' + $nl + 'typedef atomic_bool frankenphp_atomic_bool;'
@@ -553,7 +567,7 @@ jobs:
               throw "anchor not found in frankenphp.h (expect '#if PHP_VERSION_ID >= 80700' + 'typedef atomic_bool ...')"
             }
             $shim = @(
-              '/* frankenphp_php81_shim: PHP 8.1 及更早没有 Zend/zend_atomic.h，',
+              '/* frankenphp_legacy_shim: 8.2 之前没有 Zend/zend_atomic.h，',
               ' * 此时 EG(vm_interrupt) / EG(timed_out) 就是普通 bool，直接用 bool 顶上 */',
               '#if PHP_VERSION_ID < 80200',
               'typedef bool frankenphp_atomic_bool;',
@@ -564,10 +578,10 @@ jobs:
             ) -join $nl
             $ht = $ht.Replace($anchor, $shim)
 
-            # (b)(c) 两个兼容宏追加到文件末尾（>= 8.2 时展开为空，不影响现有版本）
+            # (b)(c) 两个兼容宏追加到文件末尾（PHP_VERSION_ID >= 80200 时展开为空，不影响 8.2+）
             $tail = @(
               '',
-              '/* frankenphp_php81_shim: PHP 8.1 兼容（由 CI 追加） */',
+              '/* frankenphp_legacy_shim: 8.2 以下通用兼容（由 CI 追加） */',
               '#if PHP_VERSION_ID < 80200',
               '# include <Zend/zend_hash.h>',
               '# ifndef ZEND_HASH_MAP_FOREACH_PTR',
@@ -609,37 +623,15 @@ jobs:
           }
 
           # 自证：把补丁后的关键行打进日志
-          Select-String -Path $h -Pattern 'frankenphp_php81_shim|define PHP_MODULE_STARTUP_EXTRA_ARG|define frankenphp_atomic_bool' |
+          Select-String -Path $h -Pattern 'frankenphp_legacy_shim|define PHP_MODULE_STARTUP_EXTRA_ARG|define frankenphp_atomic_bool' |
             ForEach-Object { Write-Host ("  frankenphp.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
           Select-String -Path $c -Pattern 'php_module_startup' |
             ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
           Select-String -Path $tc -Pattern 'arPacked|arData\[index\]\.val' |
             ForEach-Object { Write-Host ("  types.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
-      # PHP 8.0 兼容：8.0 与 8.1 之间又多了一批 8.1 才有的东西（全部实测过 8.0.30 的 devel pack），
-      # 能过编译的五处差异都在这里一次性补齐（>= 8.1 直接跳过）：
-      #   1) TSRM.h 的 TSRMLS_MAIN_CACHE_EXTERN()/DEFINE() 是 8.1 才有的（8.0 只有 TSRMLS_CACHE_*），
-      #      而 frankenphp.c 里那行已被 “Reconcile” 步骤改成 EXTERN 形式 → 8.0 下是未定义标识符
-      #      （报错长得像语法错：frankenphp.c:77:1 type specifier missing）。php8embed.lib 里 D 段已定义
-      #      _tsrm_ls_cache，所以只需要一个 extern 声明。
-      #   2) Zend\GracefulExit 异常类是 8.1 引入的 → 8.0 下 zend_is_graceful_exit() 不存在，垫一个恒 false。
-      #   3) _ENV/_SERVER/_REQUEST 在 8.1 里是 interned 常量 ZEND_STR_AUTOGLOBAL_*，8.0 没有；
-      #      改用 zend_string_equals_literal 按内容比较（8.1+ 仍是原来的指针比较）。
-      #   4) zend_string_init_existing_interned() 与 3 参的 zend_interned_strings_set_request_storage_handlers
-      #      都是 8.1 才有；8.0 的 setter 只收 2 参，worker 线程里改为返回普通字符串（不写 interned 表，
-      #      避免长驻进程无限增长）。
-      #   5) zend_stream_open() 在 8.0 是 2 参（filename, handle），且 zend_file_handle.filename 在 8.0 还是
-#      const char *（8.1 起才改成 zend_string *）；zend_file_handle.primary_script 也是 8.1 才有。
-      - name: Patch FrankenPHP sources for PHP 8.0
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $ver = [version]$env:PHP_VERSION_RESOLVED
-          if ($ver -ge [version]"8.1.0") {
-            Write-Host "PHP $ver >= 8.1，不需要 8.0 兼容补丁"
-            exit 0
-          }
 
+          $ErrorActionPreference = "Stop"
           $repo = Join-Path $env:GITHUB_WORKSPACE "frankenphp"
           $c = Join-Path $repo "frankenphp.c"
           $compat = Join-Path $repo "frankenphp_php80_compat.h"
@@ -690,155 +682,92 @@ jobs:
 
           # ---------- 2) 源码补丁（全部用锚点精确替换，找不到就报错） ----------
           $ct = [System.IO.File]::ReadAllText($c)
-          if ($ct.Contains('frankenphp_php80_compat.h')) {
-            Write-Host "frankenphp.c 已打过 8.0 补丁，跳过"
-            exit 0
-          }
-          $nl = if ($ct.Contains("`r`n")) { "`r`n" } else { "`n" }
+          $already80 = $ct.Contains('frankenphp_php80_compat.h')
+          if ($already80) {
+            Write-Host "frankenphp.c 已含 8.0 shim，不重复插入（只做校验）"
+          } else {
+            $nl = if ($ct.Contains("`r`n")) { "`r`n" } else { "`n" }
 
-          $pairs = @(
-            @{ what = 'insert-compat-include';
-               old = (@('#if defined(PHP_WIN32) && defined(ZTS)') -join $nl);
-               new = (@('#include "frankenphp_php80_compat.h"', '', '#if defined(PHP_WIN32) && defined(ZTS)') -join $nl) },
-            @{ what = 'autoglobals-1';
-               old = (@('  zend_auto_global *auto_global;',
-                        '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
-                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
-                        '    zval *value;',
-                        '    if (auto_global->name == _env || !auto_global->auto_global_callback ||') -join $nl);
-               new = (@('  zend_auto_global *auto_global;',
-                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
-                        '    zval *value;',
-                        '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name) ||',
-                        '        !auto_global->auto_global_callback ||') -join $nl) },
-            @{ what = 'autoglobals-2';
-               old = (@('  zend_auto_global *auto_global;',
-                        '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
-                        '  zend_string *_server = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_SERVER);',
-                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
-                        '    if (auto_global->name == _env) {',
-                        '      /* skip $_ENV */',
-                        '    } else if (auto_global->name == _server) {') -join $nl);
-               new = (@('  zend_auto_global *auto_global;',
-                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
-                        '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name)) {',
-                        '      /* skip $_ENV */',
-                        '    } else if (FRANKENPHP_AUTOGLOBAL_SERVER(auto_global->name)) {') -join $nl) },
-            @{ what = 'autoglobals-request';
-               old = (@('      if (auto_global->name == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST) &&') -join $nl);
-               new = (@('      if (FRANKENPHP_AUTOGLOBAL_REQUEST(auto_global->name) &&') -join $nl) },
-            @{ what = 'init-existing-interned';
-               old = (@('  return zend_string_init_existing_interned(str, size, permanent);') -join $nl);
-               new = (@('#if PHP_VERSION_ID >= 80100',
-                        '  return zend_string_init_existing_interned(str, size, permanent);',
-                        '#else',
-                        '  /* 8.0 没有 existing 版本：worker 线程里不写 interned 表，返回普通字符串 */',
-                        '  return zend_string_init(str, size, 0);',
-                        '#endif') -join $nl) },
-            @{ what = 'set-request-storage-handlers';
-               old = (@('    zend_interned_strings_set_request_storage_handlers(',
-                        '        zend_new_interned_string, frankenphp_init_interned,',
-                        '        zend_string_init_existing_interned);') -join $nl);
-               new = (@('#if PHP_VERSION_ID >= 80100',
-                        '    zend_interned_strings_set_request_storage_handlers(',
-                        '        zend_new_interned_string, frankenphp_init_interned,',
-                        '        zend_string_init_existing_interned);',
-                        '#else',
-                        '    /* 8.0 的 setter 只有 2 个参数 */',
-                        '    zend_interned_strings_set_request_storage_handlers(',
-                        '        zend_new_interned_string, frankenphp_init_interned);',
-                        '#endif') -join $nl) },
-            @{ what = 'zend_stream_open';
-               old = (@('  zend_result result = zend_stream_open(file_handle);') -join $nl);
-               new = (@('#if PHP_VERSION_ID >= 80100',
-                        '  zend_result result = zend_stream_open(file_handle);',
-                        '#else',
-                        '  /* 8.0 的 zend_stream_open 是 2 参，且 zend_file_handle.filename',
-                  '   * 还是 const char *（8.1 起才改成 zend_string *） */',
-                        '  zend_result result =',
-                        '      zend_stream_open(file_handle->filename, file_handle);',
-                        '#endif') -join $nl) },
-            @{ what = 'primary_script';
-               old = (@('      file_handle.primary_script = 1;') -join $nl);
-               new = (@('#if PHP_VERSION_ID >= 80100',
-                        '      file_handle.primary_script = 1;',
-                        '#endif') -join $nl) }
-          )
+            $pairs = @(
+              @{ what = 'insert-compat-include';
+                 old = (@('#if defined(PHP_WIN32) && defined(ZTS)') -join $nl);
+                 new = (@('#include "frankenphp_php80_compat.h"', '', '#if defined(PHP_WIN32) && defined(ZTS)') -join $nl) },
+              @{ what = 'autoglobals-1';
+                 old = (@('  zend_auto_global *auto_global;',
+                          '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
+                          '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                          '    zval *value;',
+                          '    if (auto_global->name == _env || !auto_global->auto_global_callback ||') -join $nl);
+                 new = (@('  zend_auto_global *auto_global;',
+                          '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                          '    zval *value;',
+                          '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name) ||',
+                          '        !auto_global->auto_global_callback ||') -join $nl) },
+              @{ what = 'autoglobals-2';
+                 old = (@('  zend_auto_global *auto_global;',
+                          '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
+                          '  zend_string *_server = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_SERVER);',
+                          '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                          '    if (auto_global->name == _env) {',
+                          '      /* skip $_ENV */',
+                          '    } else if (auto_global->name == _server) {') -join $nl);
+                 new = (@('  zend_auto_global *auto_global;',
+                          '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                          '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name)) {',
+                          '      /* skip $_ENV */',
+                          '    } else if (FRANKENPHP_AUTOGLOBAL_SERVER(auto_global->name)) {') -join $nl) },
+              @{ what = 'autoglobals-request';
+                 old = (@('      if (auto_global->name == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST) &&') -join $nl);
+                 new = (@('      if (FRANKENPHP_AUTOGLOBAL_REQUEST(auto_global->name) &&') -join $nl) },
+              @{ what = 'init-existing-interned';
+                 old = (@('  return zend_string_init_existing_interned(str, size, permanent);') -join $nl);
+                 new = (@('#if PHP_VERSION_ID >= 80100',
+                          '  return zend_string_init_existing_interned(str, size, permanent);',
+                          '#else',
+                          '  /* 8.0 没有 existing 版本：worker 线程里不写 interned 表，返回普通字符串 */',
+                          '  return zend_string_init(str, size, 0);',
+                          '#endif') -join $nl) },
+              @{ what = 'set-request-storage-handlers';
+                 old = (@('    zend_interned_strings_set_request_storage_handlers(',
+                          '        zend_new_interned_string, frankenphp_init_interned,',
+                          '        zend_string_init_existing_interned);') -join $nl);
+                 new = (@('#if PHP_VERSION_ID >= 80100',
+                          '    zend_interned_strings_set_request_storage_handlers(',
+                          '        zend_new_interned_string, frankenphp_init_interned,',
+                          '        zend_string_init_existing_interned);',
+                          '#else',
+                          '    /* 8.0 的 setter 只有 2 个参数 */',
+                          '    zend_interned_strings_set_request_storage_handlers(',
+                          '        zend_new_interned_string, frankenphp_init_interned);',
+                          '#endif') -join $nl) },
+              @{ what = 'zend_stream_open';
+                 old = (@('  zend_result result = zend_stream_open(file_handle);') -join $nl);
+                 new = (@('#if PHP_VERSION_ID >= 80100',
+                          '  zend_result result = zend_stream_open(file_handle);',
+                          '#else',
+                          '  /* 8.0 的 zend_stream_open 是 2 参，且 zend_file_handle.filename',
+                          '   * 还是 const char *（8.1 起才改成 zend_string *） */',
+                          '  zend_result result =',
+                          '      zend_stream_open(file_handle->filename, file_handle);',
+                          '#endif') -join $nl) },
+              @{ what = 'primary_script';
+                 old = (@('      file_handle.primary_script = 1;') -join $nl);
+                 new = (@('#if PHP_VERSION_ID >= 80100',
+                          '      file_handle.primary_script = 1;',
+                          '#endif') -join $nl) }
+            )
 
-          foreach ($p in $pairs) {
-            if (-not $ct.Contains($p.old)) { throw ("anchor not found: " + $p.what) }
-            $ct = $ct.Replace($p.old, $p.new)
+            foreach ($p in $pairs) {
+              if (-not $ct.Contains($p.old)) { throw ("anchor not found: " + $p.what) }
+              $ct = $ct.Replace($p.old, $p.new)
+            }
+            [System.IO.File]::WriteAllText($c, $ct)
+            Write-Host "patched frankenphp.c: 8.0 shims (TSRMLS / autoglobals / graceful_exit / interned / zend_stream_open / primary_script)"
           }
-          [System.IO.File]::WriteAllText($c, $ct)
-          Write-Host "patched frankenphp.c: 8.0 shims (TSRMLS / autoglobals / graceful_exit / interned / zend_stream_open / primary_script)"
 
           # 自证：把补丁后的关键行打进日志
           Select-String -Path $c -Pattern 'frankenphp_php80_compat.h|FRANKENPHP_AUTOGLOBAL_|PHP_VERSION_ID >= 80100|PHP_VERSION_ID < 80100' |
             ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
-
-      # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
-      # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
-      - name: Strip LTCG CLI objects from php8embed.lib
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
-          $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
-          if (-not (Test-Path $llvmAr)) {
-            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter llvm-ar.exe -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-            if ($found) { $llvmAr = $found.FullName }
-          }
-          if (-not (Test-Path $llvmAr)) { throw "llvm-ar not found" }
-
-          $members = @(& $llvmAr t $embed | Where-Object { $_ -match '(\\|/)sapi(\\|/)cli(\\|/).*\.obj$' })
-          if ($members.Count -gt 0) {
-            Write-Host "removing $($members.Count) objects"
-            & $llvmAr d $embed @members
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "nothing to strip"
-          }
-
-      # PHP 8.3+ 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
-      # 而 frankenphp.c 在 Windows + ZTS 下也会定义同一个符号（它假设 PHP 只引用不定义），
-      # 于是 lld-link 报 duplicate symbol: _tsrm_ls_cache。
-      # 这里先用 llvm-nm 看 php8embed.lib 到底定义没定义，再决定是否去掉 frankenphp 那份定义。
-      - name: Reconcile _tsrm_ls_cache definition
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
-
-          $nm = "C:\Program Files\LLVM\bin\llvm-nm.exe"
-          if (-not (Test-Path $nm)) {
-            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter llvm-nm.exe -ErrorAction SilentlyContinue |
-                     Select-Object -First 1
-            if ($found) { $nm = $found.FullName }
-          }
-
-          $definedByPhp = $null
-          if (Test-Path $nm) {
-            $out = & $nm --defined-only $embed 2>$null
-            if ($LASTEXITCODE -eq 0 -and $out) {
-              $definedByPhp = @($out | Select-String -SimpleMatch '_tsrm_ls_cache').Count -gt 0
-            }
-          }
-          if ($null -eq $definedByPhp) {
-            # 兜底：8.3 ~ 8.5 的 embed SAPI 自己定义该符号，8.6+ 改为由宿主二进制提供
-            $definedByPhp = ([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.6.0")
-            Write-Host "llvm-nm unavailable, guessing by PHP version: $definedByPhp"
-          }
-          Write-Host "_tsrm_ls_cache defined by php8embed.lib: $definedByPhp"
-
-          if ($definedByPhp) {
-            $src = Join-Path $env:GITHUB_WORKSPACE "frankenphp\frankenphp.c"
-            $text = [System.IO.File]::ReadAllText($src)
-            $patched = $text -replace '(?m)^TSRMLS_MAIN_CACHE_DEFINE\(\)[ \t]*\r?$', 'TSRMLS_MAIN_CACHE_EXTERN() /* patched: 定义已在 php8embed.lib(php_embed.obj) 里 */'
-            if ($patched -eq $text) { throw "patch point TSRMLS_MAIN_CACHE_DEFINE() not found in frankenphp.c" }
-            [System.IO.File]::WriteAllText($src, $patched)
-            Write-Host "frankenphp.c patched: dropped its own _tsrm_ls_cache definition"
-          }
 
       # PHP 官方 Windows 构建依赖（vs16 = VS2019 v142 / MSVC 14.29，官方 8.0.30 包就是这套）。
       # 列表取自 php-sdk 的 packages-8.0-vs16-x64-stable.txt（37 行，实测 200；8.0 的 vs17 / vc15
@@ -1176,6 +1105,72 @@ jobs:
             & cmd /c "nmake /nologo $t" 2>&1 | Out-Null
             if (Test-Path (Join-Path $out $t)) { Write-Host "extra target built: $t" }
             else { Write-Host "extra target not available: $t（Makefile 里没有这个目标的规则，跳过）" }
+          }
+
+      # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
+      # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
+      - name: Strip LTCG CLI objects from php8embed.lib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:PHP_BIN) { throw "PHP_BIN 未设置：php8embed.lib 还没编出来，本步必须排在 Build PHP 之后" }
+          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
+          $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
+          if (-not (Test-Path $llvmAr)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter llvm-ar.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $llvmAr = $found.FullName }
+          }
+          if (-not (Test-Path $llvmAr)) { throw "llvm-ar not found" }
+
+          $members = @(& $llvmAr t $embed | Where-Object { $_ -match '(\\|/)sapi(\\|/)cli(\\|/).*\.obj$' })
+          if ($members.Count -gt 0) {
+            Write-Host "removing $($members.Count) objects"
+            & $llvmAr d $embed @members
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "nothing to strip"
+          }
+
+      # PHP 8.3+ 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
+      # 而 frankenphp.c 在 Windows + ZTS 下也会定义同一个符号（它假设 PHP 只引用不定义），
+      # 于是 lld-link 报 duplicate symbol: _tsrm_ls_cache。
+      # 这里先用 llvm-nm 看 php8embed.lib 到底定义没定义，再决定是否去掉 frankenphp 那份定义。
+      - name: Reconcile _tsrm_ls_cache definition
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:PHP_BIN) { throw "PHP_BIN 未设置：php8embed.lib 还没编出来，本步必须排在 Build PHP 之后" }
+          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
+
+          $nm = "C:\Program Files\LLVM\bin\llvm-nm.exe"
+          if (-not (Test-Path $nm)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter llvm-nm.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $nm = $found.FullName }
+          }
+
+          $definedByPhp = $null
+          if (Test-Path $nm) {
+            $out = & $nm --defined-only $embed 2>$null
+            if ($LASTEXITCODE -eq 0 -and $out) {
+              $definedByPhp = @($out | Select-String -SimpleMatch '_tsrm_ls_cache').Count -gt 0
+            }
+          }
+          if ($null -eq $definedByPhp) {
+            # 兜底：8.3 ~ 8.5 的 embed SAPI 自己定义该符号，8.6+ 改为由宿主二进制提供
+            $definedByPhp = ([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.6.0")
+            Write-Host "llvm-nm unavailable, guessing by PHP version: $definedByPhp"
+          }
+          Write-Host "_tsrm_ls_cache defined by php8embed.lib: $definedByPhp"
+
+          if ($definedByPhp) {
+            $src = Join-Path $env:GITHUB_WORKSPACE "frankenphp\frankenphp.c"
+            $text = [System.IO.File]::ReadAllText($src)
+            $patched = $text -replace '(?m)^TSRMLS_MAIN_CACHE_DEFINE\(\)[ \t]*\r?$', 'TSRMLS_MAIN_CACHE_EXTERN() /* patched: 定义已在 php8embed.lib(php_embed.obj) 里 */'
+            if ($patched -eq $text) { throw "patch point TSRMLS_MAIN_CACHE_DEFINE() not found in frankenphp.c" }
+            [System.IO.File]::WriteAllText($src, $patched)
+            Write-Host "frankenphp.c patched: dropped its own _tsrm_ls_cache definition"
           }
 
       # 兜底：nmake 没编出来的扩展，从官方 php-8.0.30-Win32-vs16-x64.zip 里取同名 dll 直接补上。
