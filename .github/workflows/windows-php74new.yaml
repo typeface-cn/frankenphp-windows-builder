@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r10 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure without php-sdk/bison/re2c (SDK & parser-tool checks neutralised, .y/.re backdated) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r11 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker version probe fallback, Makefile assertion) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -218,6 +218,33 @@ jobs:
             Write-Host "confutils.js: bison/re2c 硬性检查 -> 警告（不重新生成 parser）"
           } else {
             Write-Host "::warning::confutils.js 里没找到 bison/re2c 的 ERROR，PHP 构建脚本可能变了"
+          }
+
+          # toolset_setup_linker() 里：var ver = probe_binary(link); var major = ver.substr(0,2);
+          # 在 VS18（MSVC 19.52）上 probe 返回 0（不是字符串）→ ver.substr 抛
+          # "Object doesn't support property or method 'substr'"，configure 半途崩掉但
+          # configure.bat 仍返回 0，结果是 Makefile 没生成（nmake 才报 U1064 MAKEFILE not found）。
+          # link 与 cl 同属一个工具集、minor 号一致（cl 19.52 <-> link 14.52），探测失败时按 cl 推。
+          $injectLines = @(
+            'var ver = probe_binary(lnk);',
+            "`t/* patched: link.exe 版本探测失败时按 cl 推算（cl 19.x <-> link 14.x，minor 相同） */",
+            "`tif (!ver || typeof ver != `"string`") {",
+            "`t`tvar clv = probe_binary(PHP_CL);",
+            "`t`tver = `"14.00`";",
+            "`t`tif (clv && typeof clv == `"string`" && clv.match(/([0-9]+)\.([0-9]+)/)) {",
+            "`t`t`tver = `"14.`" + RegExp.`$2;",
+            "`t`t}",
+            "`t`tSTDOUT.WriteLine(`"  link.exe version probe failed, using `" + ver);",
+            "`t}"
+          )
+          $inject = $injectLines -join "`r`n"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          if ($ct.Contains('var ver = probe_binary(lnk);')) {
+            $ct = $ct.Replace('var ver = probe_binary(lnk);', $inject)
+            [System.IO.File]::WriteAllText($cu, $ct)
+            Write-Host "confutils.js: link.exe 版本探测加了兜底（按 cl 推算，避免 substr 崩溃）"
+          } else {
+            Write-Host "::warning::confutils.js 里没找到 probe_binary(lnk)，链接器版本逻辑可能变了"
           }
 
           "PHP_SRC=$src" >> $env:GITHUB_ENV
@@ -831,6 +858,11 @@ jobs:
             Write-Host "configure $cfgArgs"
             & cmd /c "configure.bat $cfgArgs" 2>&1 | ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) { throw "configure 失败（exit $LASTEXITCODE）" }
+            # configure.js 中途 JScript 报错时 configure.bat 仍返回 0，只能靠 Makefile 是否存在判断
+            if (-not (Test-Path (Join-Path $src "Makefile"))) {
+              throw "configure 没有生成 Makefile（configure.js 中途报错，看上面第一条 JavaScript runtime error）"
+            }
+            Write-Host "Makefile 已生成: $((Get-Item (Join-Path $src 'Makefile')).Length) 字节"
 
             & cmd /c "nmake /nologo" 2>&1 | ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) { throw "nmake 失败（exit $LASTEXITCODE）" }
