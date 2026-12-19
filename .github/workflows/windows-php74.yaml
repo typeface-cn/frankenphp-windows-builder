@@ -76,7 +76,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r3 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts (getenv/log_message/interned), php74 compat header (zend_result / hash_release / ZVAL_STRINGL_FAST / RETURN_THROWS / Z_PARAM_*_OR_NULL), arginfo 7.4 rewrite"
+          Write-Host "windows-php74.yaml rev r4 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header (zend_result / hash_release / ZVAL_STRINGL_FAST / RETURN_THROWS / Z_PARAM_*_OR_NULL), arginfo 7.4 rewrite; r4: php_module_startup 3rd arg + PG(last_error_message) char*->zend_string for go_log_attrs"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -305,6 +305,8 @@ jobs:
             '#ifndef FRANKENPHP_PHP74_COMPAT_H',
             '#define FRANKENPHP_PHP74_COMPAT_H',
             '',
+            '#include <string.h> /* 7.4 的 php.h 不保证带进 strlen */',
+            '',
             '/* (1) 8.0 才把 SUCCESS/FAILURE 换成 zend_result，7.4 只有 int */',
             'typedef int zend_result;',
             '',
@@ -382,6 +384,28 @@ jobs:
             @{ what = 'insert-compat-include';
                old = (@('#if defined(PHP_WIN32) && defined(ZTS)') -join $nl);
                new = (@('#include "frankenphp_php74_compat.h"', '', '#if defined(PHP_WIN32) && defined(ZTS)') -join $nl) },
+            @{ what = 'module-startup-arg';
+               old = (@('  int result = php_module_startup(sapi_module, &frankenphp_module);') -join $nl);
+               new = (@('  /* 7.4/8.1 的 php_module_startup 是 3 参：第三个参数是“额外模块数”，必须 >= 1，',
+                        '   * 为 0 时 php_register_extensions_bc 的 while(count--) 一次都不跑，模块根本不会注册 */',
+                        '  int result =',
+                        '      php_module_startup(sapi_module, &frankenphp_module PHP_MODULE_STARTUP_EXTRA_ARG);') -join $nl) },
+            @{ what = 'last-error-message-zend-string';
+               old = (@('    if (PG(last_error_message)) {',
+                        '      go_log_attrs(thread_index, PG(last_error_message), 8, NULL);',
+                        '      PG(last_error_message) = NULL;',
+                        '      PG(last_error_file) = NULL;',
+                        '    }') -join $nl);
+               new = (@('    if (PG(last_error_message)) {',
+                        '      /* 7.4 的 PG(last_error_message) 是 char*（8.0 起才是 zend_string*），',
+                        '       * 而 Go 端的 go_log_attrs 按 zend_string* 读，这里包一层临时字符串 */',
+                        '      zend_string *_lem = zend_string_init(',
+                        '          PG(last_error_message), strlen(PG(last_error_message)), 0);',
+                        '      go_log_attrs(thread_index, _lem, 8, NULL);',
+                        '      zend_string_release(_lem);',
+                        '      PG(last_error_message) = NULL;',
+                        '      PG(last_error_file) = NULL;',
+                        '    }') -join $nl) },
             @{ what = 'autoglobals-1';
                old = (@('  zend_auto_global *auto_global;',
                         '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
