@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r12 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r13 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -319,6 +319,23 @@ jobs:
             throw "$($rej.Count) 个 .rej：补丁没有完整应用"
           }
           if ($ok -lt 110) { throw "只应用了 $ok 个补丁（预期 >= 110，共 115 减 1 个重复跳过），补丁基线可能变了" }
+                    # Debian 的 0019-php-5.3.9-gnusrc.patch 往 main/php.h 里塞了 #include "php_config.h"，
+          # 那是 Linux 下 autoconf 生成的（Debian 用 main/php_config.h.in 生成）。Windows 上没有这个
+          # 文件（Windows 用 main/config.w32.h，由 configure.js 生成），于是第一个编译单元就
+          # C1083: Cannot open include file: 'php_config.h'。给这句加 #ifndef PHP_WIN32 包起来。
+          $phpH = Join-Path $src "main\php.h"
+          $h = [System.IO.File]::ReadAllText($phpH)
+          $hOld = "#include `"php_config.h`"`r`n#include `"php_version.h`""
+          if (-not $h.Contains($hOld)) { $hOld = "#include `"php_config.h`"`n#include `"php_version.h`"" }
+          if ($h.Contains($hOld)) {
+            $hNew = "#ifndef PHP_WIN32`r`n#include `"php_config.h`"`r`n#endif`r`n#include `"php_version.h`""
+            [System.IO.File]::WriteAllText($phpH, $h.Replace($hOld, $hNew))
+            Write-Host "main/php.h: php_config.h 只在非 Windows 下包含（Windows 走 config.w32.h）"
+          } else {
+            $n = ([regex]::Matches($h, '#include "php_config.h"')).Count
+            throw "main/php.h 里没找到预期的 php_config.h 包含块（实际出现 $n 次），0019 补丁内容可能变了"
+          }
+
           "PHP_PATCH_COUNT=$ok" >> $env:GITHUB_ENV
           "PHP_PATCH_CVE_COUNT=$cve" >> $env:GITHUB_ENV
 
