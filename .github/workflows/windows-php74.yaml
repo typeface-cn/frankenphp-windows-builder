@@ -76,7 +76,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r4 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header (zend_result / hash_release / ZVAL_STRINGL_FAST / RETURN_THROWS / Z_PARAM_*_OR_NULL), arginfo 7.4 rewrite; r4: php_module_startup 3rd arg + PG(last_error_message) char*->zend_string for go_log_attrs"
+          Write-Host "windows-php74.yaml rev r5 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header, arginfo 7.4 rewrite; r5: types.go C._Bool(persistent) -> C.int (7.4 zend_string_init)"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -543,6 +543,32 @@ jobs:
           [System.IO.File]::WriteAllText($ai, $at)
           Write-Host "patched frankenphp_arginfo.h: 7.4 形式（去掉默认值/联合类型）"
 
+          # ---------- 5) types.go：7.4 的 zend_string_init 第 3 参是 int persistent（8.0 起才是 bool） ----------
+          #      这里是 cgo 的类型检查，C._Bool 传给 int 形参直接编译失败，必须在 Go 侧改成 C.int。
+          $tg = Join-Path $repo "types.go"
+          if (-not (Test-Path $tg)) { throw "not found: $tg" }
+          $gt = [System.IO.File]::ReadAllText($tg)
+          if ($gt.Contains('php74PersistentFlag')) {
+            Write-Host "types.go 已打过 7.4 补丁，跳过"
+          } else {
+            $oldBool = 'C._Bool(persistent)'
+            if (-not $gt.Contains($oldBool)) { throw "anchor not found in types.go: C._Bool(persistent)" }
+            $gt = $gt.Replace($oldBool, 'php74PersistentFlag(persistent)')
+            $helper = @(
+              '',
+              '// php74PersistentFlag: PHP 7.4 的 zend_string_init 第 3 参是 int persistent（8.0 起才是 bool）',
+              'func php74PersistentFlag(persistent bool) C.int {',
+              '	if persistent {',
+              '		return 1',
+              '	}',
+              '	return 0',
+              '}',
+              ''
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($tg, $gt + $helper)
+            Write-Host "patched types.go: C._Bool(persistent) -> php74PersistentFlag(persistent)"
+          }
+
           # 自证：把补丁后的关键行打进日志
           Select-String -Path $c -Pattern 'frankenphp_php74_compat.h|FRANKENPHP_AUTOGLOBAL_|zend_stream_open\(' |
             ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
@@ -550,6 +576,8 @@ jobs:
             ForEach-Object { Write-Host ("  frankenphp.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
           Select-String -Path $t -Pattern 'arData\[index\]\.val' |
             ForEach-Object { Write-Host ("  types.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $tg -Pattern 'php74PersistentFlag' |
+            ForEach-Object { Write-Host ("  types.go:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
       # 老版本（含 7.4）的 php7embed.lib 里通常没有 sapi\cli 的 LTCG 成员，这一步会打印 nothing to strip，
       # 但保留逻辑：一旦某个重打包版本带上了，lld-link 会因 /GL 位码和 CRT 符号冲突而失败
