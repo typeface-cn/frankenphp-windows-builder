@@ -8,7 +8,7 @@
 #   2) 打 Rocky Linux 9 AppStream 里 php:8.0 模块的 CVE 回补（Red Hat 的 backport 集，取自 .src.rpm）：
 #      42 个补丁 = 34 个 CVE + 2 个 GHSA + 1 个 GH advisory(gh22643) + 4 个上游 8.2.x 整文件回补
 #      + 1 个 soap 段错误修复(php-8.0.30-soap.patch)；对 vanilla php-8.0.30 实测全部干净应用、0 个 .rej
-#   2b) 补 PHP2Shell（CVE-2026-109618/109619）剩下的那一处（另两处 8.0.30 已自带，下面有说明）
+#   2b) 补 PHP2Shell（CVE-2026-109618/109619）剩下的那一处（另两处 8.0.30 已自带；直接改 main/main.c）
 #   3) 下载 php-sdk 的 vs16 x64 构建依赖（37 个包，解压成 deps\{include,lib,bin}）
 #   4) 用 MSVC 14.29（vs16，与官方 8.0 包同一档）buildconf + configure + nmake 编出 php8ts.dll /
 #      php8embed.lib / php.exe / ext\*.dll / phpdbg.exe / php8phpdbg.dll
@@ -84,8 +84,6 @@ env:
   # oci8-19 / pdo_oci 需要 oci.h + oci.lib，php-sdk 的 deps 里没有 Oracle 客户端，单独取 19.33（19c）
   ORA_IC_SDK_URL: "https://download.oracle.com/otn_software/nt/instantclient/1933000/instantclient-sdk-windows.x64-19.33.0.0.0dbru.zip"
   ORA_IC_BASIC_URL: "https://download.oracle.com/otn_software/nt/instantclient/1933000/instantclient-basiclite-windows.x64-19.33.0.0.0dbru.zip"
-  # PHP2Shell 回补补丁（本文件内联，见 “Backport PHP2Shell” 一步），打之前校验 sha256
-  PHP_P2S_SHA256: "37512fc5a72aad685a062a9a2ea0bc43685a5b765b30127a984472c22286a373"
   FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.2' }}
   PHP_VERSION_WANT: "8.0.30"
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
@@ -101,7 +99,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php80.yaml rev r1 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk on main/main.c + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.1/8.0 compat patches + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows-php80.yaml rev r2 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.1/8.0 compat patches + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -383,45 +381,68 @@ jobs:
           "PHP_PATCH_COUNT=$($sec.Count)" >> $env:GITHUB_ENV
           "PHP_PATCH_CVE_COUNT=$($cves.Count)" >> $env:GITHUB_ENV
 
-      # PHP2Shell（CVE-2026-109618 / CVE-2026-109619）在 8.0 上只需要补一处：
-      #   1) 内存耗尽不再 longjmp 回引擎 —— 8.0.30 已经自带（Zend/zend_alloc.c 的 zend_mm_safe_error_ex()
-      #      里 fprintf + _exit(1)，压根不会回到引擎），不用再改；
-      #   2) multipart 只保留 Content-Disposition / Content-Type、忽略重复头、限制 part 数量
-      #      —— 8.0.30 也已经自带（php_mime_should_save_hdr() + max_multipart_body_parts）；
-      #   3) 请求收尾清空 EG 上的错误/异常状态 —— 8.0.30 没有，这一步回补：
-      #      php_request_shutdown() 末尾把 EG(exception) 置 NULL、error_reporting 复位成 E_ALL，
+      # PHP2Shell（CVE-2026-109618 / CVE-2026-109619）在 8.0.30 上只缺一处，这里直接改源码，不用 patch/base64：
+      #   1) 内存耗尽不再 longjmp 回引擎 —— 8.0.30 已自带（Zend/zend_alloc.c 的 zend_mm_safe_error_ex()
+      #      已经是 fprintf(stderr) + zend_on_hard_exit() + _exit(1)，压根不回到引擎）；
+      #   2) multipart 只保留 Content-Disposition / Content-Type 头、忽略重复头、限制 part 数量
+      #      —— 8.0.30 也已自带（php_mime_should_save_hdr() + max_multipart_body_parts）；
+      #   3) 请求收尾清空 EG 上的错误/异常状态 —— 8.0.30 没有，本步回补：在 php_request_shutdown()
+      #      末尾（PG(modules_activated) = 0; 之后、函数右括号之前）插入
+      #      EG(exception) = NULL; + EG(error_reporting) = E_ALL;
       #      避免驻留 SAPI（FrankenPHP worker）里上一个请求的异常/错误掩码漏到下一个请求。
       #      注：php_error_cb() 的 last_error_* 静态状态在同一函数前面已经 clear_last_error() 掉。
-      # 补丁内联在本文件里（不依赖任何外部 commit），打之前校验 sha256。
+      # 上一版是把补丁内联成 base64 再落到 .patch 走 patch.exe，但脚本里那串 base64 抄错了一位
+      # （…c3RhdGljCis… 写成了 …c3RhdGljSis…），解出来的 597 字节和预期 sha256 对不上、
+      # 第 9 行就 throw 了。现在改成“按锚点插代码”，没有 base64、没有 .patch、没有跨进程编码，
+      # 锚点唯一性、插入结果、幂等性都在本步内自证。
       - name: Backport PHP2Shell (CVE-2026-109618 / CVE-2026-109619)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $src = $env:PHP_SRC
+          $main = Join-Path $src "main\main.c"
+          if (-not (Test-Path $main)) { throw "not found: $main" }
 
-          $b64 = "LS0tIGEvbWFpbi9tYWluLmMKKysrIGIvbWFpbi9tYWluLmMKQEAgLTE5MDcsNiArMTkwNywxNCBAQAogCiAJLyogTWF5IGJlIGFjY2Vzc2VkIGJlZm9yZSBwaHBfcmVxdWVzdF9zdGFydHVwKCkgKi8KIAlQRyhtb2R1bGVzX2FjdGl2YXRlZCkgPSAwOworCisJLyogUEhQMlNoZWxsIChDVkUtMjAyNi0xMDk2MTggLyBDVkUtMjAyNi0xMDk2MTkpIGhhcmRlbmluZy4KKwkgKiBBIHJlc2lkZW50IFNBUEkgKEZyYW5rZW5QSFAgd29ya2VyLCBlbWJlZCkgcnVucyBtYW55IHJlcXVlc3RzIGluc2lkZSBvbmUgcHJvY2VzczoKKwkgKiBuZWl0aGVyIGFuIHVuY2F1Z2h0IGV4Y2VwdGlvbiBub3IgdGhlIGVycm9yX3JlcG9ydGluZyBtYXNrIG9mIHRoZSByZXF1ZXN0IHRoYXQKKwkgKiBqdXN0IGVuZGVkIG1heSBsZWFrIGludG8gdGhlIG5leHQgb25lLiBwaHBfZXJyb3JfY2IoKSdzIGxhc3RfZXJyb3JfKiBzdGF0aWNKKwkgKiBzdGF0ZSBpcyBhbHJlYWR5IGRyb3BwZWQgYWJvdmUgdGhyb3VnaCBjbGVhcl9sYXN0X2Vycm9yKCkuICovCisJRUcoZXhjZXB0aW9uKSA9IE5VTEw7CisJRUcoZXJyb3JfcmVwb3J0aW5nKSA9IEVfQUxMOwogfQogLyogfX19ICovCiAK"
-          $p2s = Join-Path $env:TEMP "php2shell-8.0.patch"
-          [System.IO.File]::WriteAllBytes($p2s, [Convert]::FromBase64String($b64))
-          $sha = (Get-FileHash $p2s -Algorithm SHA256).Hash.ToLower()
-          if ($sha -ne $env:PHP_P2S_SHA256.ToLower()) { throw "内联补丁内容变了：sha256=$sha，预期 $env:PHP_P2S_SHA256" }
-          Write-Host ("php2shell patch: {0} 字节, sha256 ok" -f (Get-Item $p2s).Length)
-
-          # 先把“8.0.30 已自带的两处”再确认一遍，说明为什么这份补丁只有 main/main.c 一段
+          # 先把“8.0.30 已自带的两处”再确认一遍，说明为什么这份改动只有 main/main.c 一段
           $alloc = Join-Path $src "Zend\zend_alloc.c"
           if (-not (Select-String -Path $alloc -Pattern "zend_mm_safe_error_ex" -SimpleMatch)) { throw "8.0.30 应该自带 zend_mm_safe_error_ex" }
+          if (-not (Select-String -Path $alloc -Pattern "zend_on_hard_exit" -SimpleMatch)) { throw "8.0.30 的 OOM 处理应该走 zend_on_hard_exit（fail-stop）" }
           $rfc = Join-Path $src "main\rfc1867.c"
           if (-not (Select-String -Path $rfc -Pattern "php_mime_should_save_hdr" -SimpleMatch)) { throw "8.0.30 应该自带 php_mime_should_save_hdr" }
+          if (-not (Select-String -Path $rfc -Pattern "max_multipart_body_parts" -SimpleMatch)) { throw "8.0.30 应该自带 max_multipart_body_parts" }
           Write-Host "8.0.30 已含：OOM fail-stop + multipart 头过滤/part 上限；本步只补请求收尾清状态"
 
-          $patchExe = "C:\Program Files\Git\usr\bin\patch.exe"
-          if (-not (Test-Path $patchExe)) { $patchExe = (Get-Command patch.exe -ErrorAction SilentlyContinue).Source }
-          if (-not $patchExe) { throw "找不到 patch.exe" }
-          & $patchExe -p1 -N -F2 -d $src -i $p2s 2>&1 | ForEach-Object { Write-Host $_ }
-          if ($LASTEXITCODE -ne 0) { throw "PHP2Shell 回补打不上（exit $LASTEXITCODE）" }
+          $mt = [System.IO.File]::ReadAllText($main)
+          if ($mt -match 'PHP2Shell') {
+            Write-Host "main/main.c 里已经有 PHP2Shell 标记，跳过（幂等）"
+          } else {
+            # 锚点：php_request_shutdown() 尾部那两行（前面这行注释保证只命中函数末尾那一处，
+            # 另一处 PG(modules_activated) = 0; 在 startup 里、缩进两个 tab，不会误判）
+            $nl = if ($mt.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $anchor = "`t/* May be accessed before php_request_startup() */" + $nl + "`tPG(modules_activated) = 0;"
+            $hits = ([regex]::Matches($mt, [regex]::Escape($anchor))).Count
+            if ($hits -ne 1) { throw "锚点在 main/main.c 里出现 $hits 次（预期 1 次），源码基线不对？" }
 
-          $main = Join-Path $src "main\main.c"
-          if (-not (Select-String -Path $main -Pattern "EG\(error_reporting\) = E_ALL;" -SimpleMatch)) {
-            throw "PHP2Shell 回补没落到 main/main.c"
+            $insert = $nl + $nl +
+              "`t/* PHP2Shell (CVE-2026-109618 / CVE-2026-109619) hardening." + $nl +
+              "`t * A resident SAPI (FrankenPHP worker, embed) runs many requests inside one process:" + $nl +
+              "`t * neither an uncaught exception nor the error_reporting mask of the request that" + $nl +
+              "`t * just ended may leak into the next one. php_error_cb()'s last_error_* static" + $nl +
+              "`t * state is already dropped above through clear_last_error(). */" + $nl +
+              "`tEG(exception) = NULL;" + $nl +
+              "`tEG(error_reporting) = E_ALL;"
+
+            $new = $mt.Replace($anchor, $anchor + $insert)
+            if ($new -eq $mt) { throw "锚点没被替换（main/main.c 未改动）" }
+            [System.IO.File]::WriteAllText($main, $new, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "patched main/main.c: php_request_shutdown() 末尾 + EG(exception)=NULL + EG(error_reporting)=E_ALL"
+          }
+
+          # 自证：两行都在，且只出现一次（多插一次说明锚点逻辑出问题）
+          foreach ($pat in @("EG(exception) = NULL;", "EG(error_reporting) = E_ALL;")) {
+            $c = ([regex]::Matches([System.IO.File]::ReadAllText($main), [regex]::Escape($pat))).Count
+            if ($c -lt 1) { throw "PHP2Shell 回补没落到 main/main.c：缺 $pat" }
+            Write-Host ("  ok: {0} x{1}" -f $pat, $c)
           }
           Select-String -Path $main -Pattern 'PHP2Shell|EG\(exception\) = NULL;|EG\(error_reporting\) = E_ALL;' |
             ForEach-Object { Write-Host ("  main.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
