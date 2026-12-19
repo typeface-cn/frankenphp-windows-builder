@@ -111,7 +111,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r1 (PHP 8.1.34 only) - SOURCE BUILD: php-8.1.34 vanilla + Ubuntu 22.04 php8.1 8.1.2-1ubuntu2.29 security set (80 CVE/GHSA patches, 5-way classify: reverse-dryrun / apply / test-only-rejects / coverage>=80% / explicit-skip) + PHP2Shell via CVE-2026-109618_109619.patch (all three hunks, asserted) + http_fopen_wrapper.c whole-file backport from the Ubuntu tree + vs16 deps (packages-8.1-vs16-x64-stable, ICU 70.1) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Git usr-bin appended to PATH) + oci8-19 + 39 official extension dlls (incl. dl_test, NO phpdbg_webhelper) + php8embed.lib at root + frankenphp 8.1 source-compat (4 hunks, <8.2 only) + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows.yaml rev r2 (PHP 8.1.34 only) - SOURCE BUILD: php-8.1.34 vanilla + Ubuntu 22.04 php8.1 8.1.2-1ubuntu2.29 security set (80 CVE/GHSA patches, 5-way classify: reverse-dryrun / apply / test-only-rejects / coverage>=80% / explicit-skip) + PHP2Shell via CVE-2026-109618_109619.patch (all three hunks, asserted) + http_fopen_wrapper.c whole-file backport from the Ubuntu tree + vs16 deps (packages-8.1-vs16-x64-stable, ICU 70.1) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Git usr-bin appended to PATH) + oci8-19 + 39 official extension dlls (incl. dl_test, NO phpdbg_webhelper) + php8embed.lib at root + frankenphp 8.1 source-compat (4 hunks, <8.2 only) + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -491,7 +491,7 @@ jobs:
       # 的发行）。所以这里不自己写补丁：上一步的 CVE-2026-109618_109619.patch（Ubuntu 收的正是 upstream
       # EOL branch 的 minimal mitigation）把三处全带进来，本步只做逐点断言 —— 缺任何一处就失败。
       #   1) 内存耗尽不再 longjmp 回引擎：Zend/zend_alloc.c 的 zend_mm_safe_error_ex()
-      #      （fprintf(stderr) + zend_on_hard_exit() + _exit(1)，fail-stop）；
+      #      （fprintf(stderr) + fflush(stderr) + _exit(1)，与 zend_mm_panic 同一套 fail-stop；
       #   2) multipart 只保留 Content-Disposition / Content-Type 头、忽略重复头、限制 part 数量：
       #      main/rfc1867.c 的 php_mime_should_save_hdr() + max_multipart_body_parts；
       #   3) 请求收尾清空 EG 上的错误/异常状态：Zend/zend_execute_API.c 的 shutdown_executor()
@@ -504,7 +504,6 @@ jobs:
           $src = $env:PHP_SRC
           $checks = @(
             @{ file = "Zend\zend_alloc.c";       needle = "zend_mm_safe_error_ex" },
-            @{ file = "Zend\zend_alloc.c";       needle = "zend_on_hard_exit" },
             @{ file = "main\rfc1867.c";          needle = "php_mime_should_save_hdr" },
             @{ file = "main\rfc1867.c";          needle = "max_multipart_body_parts" },
             @{ file = "Zend\zend_execute_API.c"; needle = "EG(record_errors) = false;" },
@@ -517,6 +516,22 @@ jobs:
             if (-not $hit) { throw ("PHP2Shell 修复缺失: {0} 里找不到 '{1}'" -f $c.file, $c.needle) }
             Write-Host ("  ok: {0} @ {1}:{2}" -f $c.needle, (Split-Path $hit.Path -Leaf), $hit.LineNumber)
           }
+          # 第一处必须真的是 fail-stop：zend_mm_safe_error_ex 的收尾是 fflush(stderr) + _exit(1)，
+          # 不能是 longjmp 回引擎。Ubuntu 这份 EOL minimal mitigation 走的是 zend_mm_panic 的写法，
+          # 不调 zend_on_hard_exit()（8.0.30 上游才那样写），所以这里按函数体查，不按符号名查。
+          $alloc = Join-Path $src "Zend\zend_alloc.c"
+          $al = [System.IO.File]::ReadAllLines($alloc)
+          $s0 = -1
+          for ($i = 0; $i -lt $al.Count; $i++) {
+            if ($al[$i] -match 'zend_mm_safe_error_ex\(const char \*format') { $s0 = $i; break }
+          }
+          if ($s0 -lt 0) { throw "zend_alloc.c 里找不到 zend_mm_safe_error_ex 的定义" }
+          $oomBody = ($al[$s0..([Math]::Min($s0 + 60, $al.Count - 1))] -join "`n")
+          foreach ($needle in @('fflush(stderr)', '_exit(1)')) {
+            if (-not $oomBody.Contains($needle)) { throw "zend_mm_safe_error_ex 里没有 '$needle'（不是 fail-stop，PHP2Shell 第一处没落位）" }
+          }
+          Write-Host ("  ok: zend_mm_safe_error_ex 是 fail-stop（fflush(stderr) + _exit(1)），定义在 zend_alloc.c:{0}" -f ($s0 + 1))
+
           # 第三处必须落在 shutdown_executor() 内部（别处的同名赋值不算）
           $api = Join-Path $src "Zend\zend_execute_API.c"
           $lines = [System.IO.File]::ReadAllLines($api)
@@ -1531,7 +1546,7 @@ jobs:
             '   前两处），本包由 Ubuntu 的 CVE-2026-109618_109619.patch 一次补齐，构建日志',
             '   "Verify PHP2Shell coverage" 一步逐点断言：',
             '   - Zend/zend_alloc.c 的 zend_mm_safe_error_ex()：内存耗尽不再 longjmp 回引擎，',
-            '     改成 fprintf(stderr) + zend_on_hard_exit() + _exit(1)（fail-stop）；',
+            '     改成 fprintf(stderr) + fflush(stderr) + _exit(1)（fail-stop，与 zend_mm_panic 同一套写法）；',
             '   - main/rfc1867.c 的 php_mime_should_save_hdr() + max_multipart_body_parts：multipart 只保留',
             '     Content-Disposition / Content-Type 头、忽略重复头、限制 part 数量；',
             '   - Zend/zend_execute_API.c 的 shutdown_executor()：请求收尾把 EG(record_errors) /',
