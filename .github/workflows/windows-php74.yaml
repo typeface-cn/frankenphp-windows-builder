@@ -741,7 +741,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: frankenphp-windows-php7.4-x86_64
+          name: frankenphp-windows-php${{ env.PHP_VERSION_WANT }}-x86_64
           path: ${{ env.DIST }}.zip
           if-no-files-found: error
 
@@ -752,7 +752,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $asset = "$env:DIST.zip"
-          $name = "frankenphp-windows-php7.4-x86_64.zip"
+          $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-x86_64.zip"
           Copy-Item $asset (Join-Path $env:TEMP $name) -Force
           gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
