@@ -43,7 +43,7 @@
 #   * 仍然存在的残余风险（OpenSSL 1.1.1s、未编入的扩展、2026-08 之后的新 CVE）写进包内 SECURITY-NOTES.txt；
 #   * 另外保留 r6 的攻击面收敛（删 CGI/phpdbg/Apache SAPI/com_dotnet）+ 强化 php.ini。
 
-name: Build FrankenPHP for Windows (PHP 7.4)
+name: Build FrankenPHP for Windows (PHP 7.4) new
 
 on:
   workflow_dispatch:
