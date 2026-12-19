@@ -1,5 +1,5 @@
-# 在 GitHub Actions 上，用 php/frankenphp 源码 + PHP 8.5（Windows 官方 ZTS 构建）
-# 编译 FrankenPHP v1.14.1 for Windows x64
+# 在 GitHub Actions 上，用 php/frankenphp 源码 + PHP 官方 Windows ZTS 构建
+# 编译 FrankenPHP for Windows x64（PHP 8.3 / 8.4 / 8.5 均可）
 #
 # 放到仓库的 .github/workflows/windows.yaml 即可（必须在这个路径，否则 Actions 不会识别）
 # 触发方式：Actions 页面手动 Run workflow（可改版本），或推送 v*.*.* tag
@@ -9,6 +9,11 @@
 #   2. PHP 不在此编译，而是下载 PHP 官方 Windows ZTS 构建（php8ts.lib / php8embed.lib）
 #      + devel pack（头文件），静态链接进 frankenphp.exe
 #   3. brotli / pthreads 通过 vcpkg 提供，watcher（热重载）用官方编译好的 msvc 包
+#
+# 版本差异提醒：
+#   * PHP 8.3 的 devel pack 是 vs16（VS2019）构建，8.4/8.5 是 vs17；脚本按页面上的实际文件名匹配，无需改。
+#   * PHP 8.3 的 Zend/zend_call_stack.h 用了 _AddressOfReturnAddress() 却没有 include <intrin.h>
+#     （PHP 8.4 才补上），MSVC 靠隐式声明能编过，clang 会直接报错，故对 < 8.4 预置 intrin.h。
 
 name: Build FrankenPHP for Windows
 
@@ -18,11 +23,11 @@ on:
       frankenphp_ref:
         description: "FrankenPHP 源码 ref（tag / 分支 / commit）"
         type: string
-        default: "v1.14.1"
+        default: "v1.14.2"
       php_version:
-        description: "PHP for Windows 版本，如 8.5.13；latest 表示最新 8.5.x"
+        description: "PHP for Windows 完整版本号，如 8.3.38 / 8.4.29 / 8.5.14；latest 表示最新 8.5.x"
         type: string
-        default: "8.5.13"
+        default: "8.5.14"
       release_tag:
         description: "可选：构建完成后上传到本仓库的某个 Release tag（留空则只产出 artifact）"
         type: string
@@ -47,10 +52,10 @@ env:
   # 与官方一致：精简 Caddy 内置存储/数据库模块
   GOFLAGS: "-tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
   PHP_BASE_URL: "https://windows.php.net/downloads/releases"
-  FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.1' }}
-  PHP_VERSION_WANT: ${{ inputs.php_version || '8.5.13' }}
+  FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.2' }}
+  PHP_VERSION_WANT: ${{ inputs.php_version || '8.5.14' }}
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
-  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ inputs.php_version || '8.5.13' }}-x86_64
+  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ inputs.php_version || '8.5.14' }}-x86_64
 
 jobs:
   build:
@@ -122,13 +127,13 @@ jobs:
           tar -xf watcher.tar -C $env:GITHUB_WORKSPACE
           Rename-Item -Path "$env:GITHUB_WORKSPACE\x86_64-pc-windows-msvc" -NewName "watcher"
 
-      # 下载 PHP 8.5 的 Windows x64 运行时包 + devel pack（含 php8embed.lib / php8ts.lib / 头文件）
+      # 下载 PHP 官方 Windows x64 运行时包 + devel pack（含 php8embed.lib / php8ts.lib / 头文件）
       - name: Download PHP for Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $page = Invoke-WebRequest -Uri "$env:PHP_BASE_URL/"
-          # 形如 php-8.5.13-Win32-vs17-x64.zip，重打包版本会带 -1 之类的后缀
+          # 形如 php-8.3.38-Win32-vs16-x64.zip / php-8.4.29-Win32-vs17-x64.zip，重打包版本会带 -1 之类的后缀
           $pattern = '^php-(\d+)\.(\d+)\.(\d+)(?:-(\d+))?-Win32-(vs\d+)-x64\.zip$'
 
           $candidates = foreach ($href in $page.Links.Href) {
@@ -156,7 +161,7 @@ jobs:
             $picked = $candidates | Where-Object { "$($_.Major).$($_.Minor).$($_.Patch)" -eq $want } |
                       Sort-Object Build | Select-Object -Last 1
           } else {
-            throw "php_version 只支持 8.5.x 形式的完整版本号或 latest，收到：$want"
+            throw "php_version 只支持 8.x.y 形式的完整版本号或 latest，收到：$want"
           }
           if (-not $picked) { throw "PHP $want not found at $env:PHP_BASE_URL/" }
 
@@ -186,7 +191,7 @@ jobs:
           "PHP_VERSION_RESOLVED=$ver" >> $env:GITHUB_ENV
 
       # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
-      # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉
+      # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
       - name: Strip LTCG CLI objects from php8embed.lib
         shell: pwsh
         run: |
@@ -209,7 +214,7 @@ jobs:
             Write-Host "nothing to strip"
           }
 
-      # PHP 8.5 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
+      # PHP 8.3+ 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
       # 而 frankenphp.c 在 Windows + ZTS 下也会定义同一个符号（它假设 PHP 只引用不定义），
       # 于是 lld-link 报 duplicate symbol: _tsrm_ls_cache。
       # 这里先用 llvm-nm 看 php8embed.lib 到底定义没定义，再决定是否去掉 frankenphp 那份定义。
@@ -234,7 +239,7 @@ jobs:
             }
           }
           if ($null -eq $definedByPhp) {
-            # 兜底：已知 PHP 8.5.x 的 embed SAPI 自己定义该符号，8.6+ 改为由宿主二进制提供
+            # 兜底：8.3 ~ 8.5 的 embed SAPI 自己定义该符号，8.6+ 改为由宿主二进制提供
             $definedByPhp = ([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.6.0")
             Write-Host "llvm-nm unavailable, guessing by PHP version: $definedByPhp"
           }
@@ -266,11 +271,27 @@ jobs:
 
           "PKG_CONFIG_PATH=$vcpkgRoot\lib\pkgconfig" >> $env:GITHUB_ENV
 
+          # === PHP 8.3 专属修正 ===
+          # Zend/zend_call_stack.h 在 ZEND_WIN32 下直接调用 _AddressOfReturnAddress()（MSVC 内建函数），
+          # 但该文件顶部没有 #include <intrin.h>（PHP 8.4 才补上 #ifdef _MSC_VER / include <intrin.h>）。
+          # MSVC 允许隐式函数声明，所以官方 CI 能编过；clang 默认 C17 会直接报：
+          #   error: call to undeclared library function '_AddressOfReturnAddress'
+          # 用 -include 把 intrin.h 预置进每个 C 编译单元，既修 8.3，也顺带覆盖 8.3 头文件里
+          # 其它可能出现的 MSVC 内建函数（clang 的 intrin.h 只在 _MSC_VER 下生效，
+          # 而 clang 以 MSVC 目标编译时正好定义了 _MSC_VER，所以这里能命中）。
+          $hostInclude = ""
+          if (([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.4.0")) {
+            $hostInclude = " -include intrin.h"
+            Write-Host "PHP $env:PHP_VERSION_RESOLVED < 8.4: prepend '-include intrin.h' for CGO_CFLAGS"
+          }
+
           $ver = "${{ steps.version.outputs.version }}"
           $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
                     "-I$env:PHP_DEVEL\include -I$env:PHP_DEVEL\include\main " +
-                    "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext"
+                    "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext" +
+                    $hostInclude
           "CGO_CFLAGS=$cflags" >> $env:GITHUB_ENV
+          Write-Host "CGO_CFLAGS=$cflags"
 
           $ldflags = "-L$vcpkgRoot\lib -lbrotlienc -L$watcherRoot -llibwatcher-c " +
                      "-L$env:PHP_BIN -L$env:PHP_DEVEL\lib -lphp8ts -lphp8embed"
@@ -310,7 +331,7 @@ jobs:
           $dist = $env:DIST
           $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows\bin"
 
-          # 1) 整份 PHP 8.5 的 Windows 发行包一起放进去：php8ts.dll、ext\、php.ini-*、php.exe、
+          # 1) 整份 PHP 的 Windows 发行包一起放进去：php8ts.dll、ext\、php.ini-*、php.exe、
           #    dev\php8ts.lib、extras\ …（官方 frankenphp-windows-x86_64.zip 就是这么组成的）
           Copy-Item -Path (Join-Path $env:PHP_BIN "*") -Destination $dist -Recurse -Force
 
