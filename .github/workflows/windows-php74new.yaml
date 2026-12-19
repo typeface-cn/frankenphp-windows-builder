@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r9 - SOURCE BUILD: php-7.4.33 + Debian u12 patches (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps (real layout assertions, libzip zipconf fixup) + no-php-sdk configure (buildconf.js SDK check removed) + shared/static extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r10 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure without php-sdk/bison/re2c (SDK & parser-tool checks neutralised, .y/.re backdated) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -197,6 +197,28 @@ jobs:
             Write-Host "::warning::buildconf.js 里没有 check_binary_tools_sdk()，PHP 构建脚本可能变了"
           }
           if (-not (Get-Command cscript.exe -ErrorAction SilentlyContinue)) { throw "cscript.exe 不可用，PHP 的 buildconf 跑不了" }
+
+          # confutils.js 里 bison / re2c 是硬性 ERROR：
+          #   ERROR: bison is required      （MINBISON 3.0.0，还会跑 bison --longversion 探版本）
+          #   ERROR: re2c is required
+          # 它们只在重新生成 parser 时才需要；我们打的是 .c/.h（.y/.re 一个没动，构建前还会把
+          # .y/.re 的时间戳往前拨），win32 的 Makefile 里也没有 re2c 规则 —— 所以把这两条降级成
+          # 警告，免得为了过探测去装 winflexbison/re2c 这套额外工具链。
+          $cu = Join-Path $src "win32\build\confutils.js"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          $changed = $false
+          foreach ($pair in @(
+              @("ERROR('bison is required')", "STDOUT.WriteLine('  WARNING: bison not found - skipped (parsers are pre-generated)')"),
+              @("ERROR('re2c is required')",  "STDOUT.WriteLine('  WARNING: re2c not found - skipped (parsers are pre-generated)')")
+          )) {
+            if ($ct.Contains($pair[0])) { $ct = $ct.Replace($pair[0], $pair[1]); $changed = $true }
+          }
+          if ($changed) {
+            [System.IO.File]::WriteAllText($cu, $ct)
+            Write-Host "confutils.js: bison/re2c 硬性检查 -> 警告（不重新生成 parser）"
+          } else {
+            Write-Host "::warning::confutils.js 里没找到 bison/re2c 的 ERROR，PHP 构建脚本可能变了"
+          }
 
           "PHP_SRC=$src" >> $env:GITHUB_ENV
           "PHP_VERSION_RESOLVED=7.4.33" >> $env:GITHUB_ENV
@@ -774,6 +796,18 @@ jobs:
           }
           if (-not (Get-Command nmake.exe -ErrorAction SilentlyContinue)) { throw "nmake 不在 PATH，vcvars 没生效" }
           Write-Host "cl: $((Get-Command cl.exe).Source)"
+
+          # configure 还要 sed（PATH_PROG('sed') 是硬性 ERROR），Git for Windows 自带
+          $gitUsrBin = "C:\Program Files\Git\usr\bin"
+          if (Test-Path (Join-Path $gitUsrBin "sed.exe")) { $env:PATH = "$gitUsrBin;$env:PATH"; Write-Host "sed: $(Join-Path $gitUsrBin 'sed.exe')" }
+          else { Write-Host "::warning::没找到 Git 的 sed.exe，configure 可能报 'sed is required'" }
+
+          # 把 .y / .re / .l 的时间戳往前拨 5 年：确保 win32 的 Makefile 不会去调 bison
+          # 重新生成 zend_language_parser.c 之类的文件（我们没有装 bison/re2c）
+          $old = (Get-Date).AddYears(-5)
+          $parsers = @(Get-ChildItem -Path $src -Recurse -Include *.y, *.re, *.l -File -ErrorAction SilentlyContinue)
+          $parsers | ForEach-Object { $_.LastWriteTime = $old }
+          Write-Host "已把 $($parsers.Count) 个 .y/.re/.l 的时间戳拨到 $($old.ToString('yyyy-MM-dd'))，避免触发 bison/re2c"
 
           # ---- configure + nmake ----
           Push-Location $src
