@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r11 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker version probe fallback, Makefile assertion) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r12 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -245,6 +245,22 @@ jobs:
             Write-Host "confutils.js: link.exe 版本探测加了兜底（按 cl 推算，避免 substr 崩溃）"
           } else {
             Write-Host "::warning::confutils.js 里没找到 probe_binary(lnk)，链接器版本逻辑可能变了"
+          }
+
+          # REMOVE_TARGET() 里有一句 configure_subst.Item("CFLAGS_PHP") = ...（对 Scripting.Dictionary
+          # 的属性式赋值），在当前 cscript 上会抛 "Unknown runtime error"，一旦有可选依赖缺失、
+          # 走到 REMOVE_TARGET 就整段 configure 崩掉。改成 Remove/Add 两步。
+          $rtOld = 'configure_subst.Item("CFLAGS_PHP") = php_flags.replace(" /D COMPILE_DL_" + EXT, "");'
+          $rtNew = @(
+            "`t`t`tconfigure_subst.Remove(""CFLAGS_PHP"");",
+            "`t`t`tconfigure_subst.Add(""CFLAGS_PHP"", php_flags.replace("" /D COMPILE_DL_"" + EXT, """"));"
+          ) -join "`r`n"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          if ($ct.Contains($rtOld)) {
+            [System.IO.File]::WriteAllText($cu, $ct.Replace($rtOld, $rtNew))
+            Write-Host "confutils.js: REMOVE_TARGET 的 Dictionary 赋值改成 Remove/Add"
+          } else {
+            Write-Host "::warning::confutils.js 里没找到 REMOVE_TARGET 的 CFLAGS_PHP 赋值，跳过"
           }
 
           "PHP_SRC=$src" >> $env:GITHUB_ENV
@@ -702,7 +718,7 @@ jobs:
             throw "arginfo 里还有 7.4 不存在的宏，改写不完整"
           }
           [System.IO.File]::WriteAllText($ai, $at)
-          Write-Host "patched frankenphp_arginfo.h: 7.4 形式（去掉默认值/联合类型）"
+          Write-Host "patched frankenphp_arginfo.h: 7.4 style (no defaults / no union types)"
 
           # ---------- 5) types.go：7.4 的 zend_string_init 第 3 参是 int persistent（8.0 起才是 bool） ----------
           #      这里是 cgo 的类型检查，C._Bool 传给 int 形参直接编译失败，必须在 Go 侧改成 C.int。
@@ -727,7 +743,7 @@ jobs:
               ''
             ) -join "`n"
             [System.IO.File]::WriteAllText($tg, $gt + $helper)
-            Write-Host "patched types.go: C._Bool(persistent) -> php74PersistentFlag(persistent)"
+            Write-Host "patched types.go: Bool(persistent) -> php74PersistentFlag(persistent)"
           }
 
           # 自证：把补丁后的关键行打进日志
@@ -851,6 +867,7 @@ jobs:
               "--enable-intl=shared", "--enable-exif=shared", "--enable-fileinfo=shared",
               "--enable-opcache=shared", "--enable-sockets", "--enable-soap", "--enable-zip",
               "--with-bz2=shared", "--with-curl=shared", "--with-openssl=shared", "--with-gd=shared",
+              "--enable-pdo", "--disable-com-dotnet",
               "--with-sodium=shared", "--with-mysqli=shared", "--with-pdo-mysql=shared",
               "--with-sqlite3=shared", "--with-pdo-sqlite=shared",
               "--with-pgsql=shared", "--with-pdo-pgsql=shared"
