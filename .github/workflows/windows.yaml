@@ -11,15 +11,16 @@
 #   3. brotli / pthreads 通过 vcpkg 提供，watcher（热重载）用官方编译好的 msvc 包
 #
 # 版本差异提醒（下面各步骤已处理，不需要改）：
-#   * PHP 8.3 的 devel pack 是 vs16（VS2019）构建，8.4/8.5 是 vs17；脚本按页面上的实际文件名匹配。
-#   * PHP 8.3 的头文件对 clang 有“刻意排除”，而本工作流用的正是 clang，共两处，PHP 8.4 起都已修掉：
+#   * 8.2 / 8.3 的 devel pack 是 vs16（VS2019）构建，8.4/8.5 是 vs17；脚本按页面上的实际文件名匹配。
+#   * 本工作流用 clang + cgo 编译，而 PHP 8.3 及更早的头文件对 clang 有“刻意排除”（PHP 8.4 起才修好），共两处：
 #       1) Zend/zend_portability.h 的 `#if defined(ZEND_WIN32) && !defined(__clang__) → include <intrin.h>`
-#          让 clang 拿不到 intrin.h，而 Zend/zend_call_stack.h 直接调用 _AddressOfReturnAddress()
-#          → 编译期 error: call to undeclared library function。
+#          让 clang 拿不到 intrin.h，而 8.3 新增的 Zend/zend_call_stack.h 直接调用 _AddressOfReturnAddress()
+#          → 编译期 error: call to undeclared library function。（只有 8.3 会踩，8.2 没这个头文件）
 #       2) Zend/zend_portability.h 的 `ZEND_FASTCALL` 只在非 clang 时是 __vectorcall，
 #          clang 下退化成空宏 → 引用未修饰符号 zend_hash_destroy，
 #          而 php8ts.lib 里只有 vectorcall 修饰名 zend_hash_destroy@@8 → 链接期成片 undefined symbol。
-#     “Patch PHP headers for clang” 一步按 PHP 8.4 的写法把这两处补上（只改本地解开的 devel pack）。
+#          （8.2 / 8.3 都会踩）
+#     “Patch PHP headers for clang” 一步按 PHP 8.4 的写法补齐，缺哪个补哪个（8.2 只补第 2 处）。
 
 name: Build FrankenPHP for Windows
 
@@ -31,7 +32,7 @@ on:
         type: string
         default: "v1.14.2"
       php_version:
-        description: "PHP for Windows 完整版本号，如 8.3.38 / 8.4.29 / 8.5.14；latest 表示最新 8.5.x"
+        description: "PHP for Windows 完整版本号，如 8.2.37 / 8.3.38 / 8.4.29 / 8.5.14；latest 表示最新 8.5.x"
         type: string
         default: "8.5.14"
       release_tag:
@@ -73,7 +74,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r4 - PHP 8.3 clang fixes: intrin.h + ZEND_FASTCALL(__vectorcall)"
+          Write-Host "windows.yaml rev r5 - PHP 8.2/8.3 clang fixes: intrin.h (8.3 only) + ZEND_FASTCALL(__vectorcall)"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -223,31 +224,35 @@ jobs:
           $ver = [version]$env:PHP_VERSION_RESOLVED
 
           # ---------- (1) zend_call_stack.h：补 <intrin.h> ----------
+          #      仅 PHP 8.3 需要：这个头文件是 8.3 才引入的（对应 ZEND_CHECK_STACK_LIMIT 新实现），
+          #      8.2 及更早根本没有它，跳过即可（8.2 头文件里也没有需要 intrin.h 的内建函数调用）。
           $h = Join-Path $env:PHP_DEVEL "include\Zend\zend_call_stack.h"
-          if (-not (Test-Path $h)) { throw "not found: $h" }
-
-          $text = [System.IO.File]::ReadAllText($h)
-          if ($text -match '<intrin\.h>') {
-            Write-Host "zend_call_stack.h 已包含 intrin.h（PHP $ver），跳过"
-          } elseif ($ver -lt [version]"8.4.0") {
-            $lines = @([System.IO.File]::ReadAllLines($h))
-            $anchor = $lines | Where-Object { $_ -match '^\s*#\s*include\s+"zend_portability\.h"' } | Select-Object -First 1
-            if (-not $anchor) { throw "anchor (include ""zend_portability.h"") not found in $h" }
-
-            $block = @(
-              '#if defined(_MSC_VER)',
-              '# include <intrin.h> /* patched: PHP 8.3 缺此 include，clang 下 _AddressOfReturnAddress 无声明 */',
-              '#endif'
-            )
-            $out = New-Object System.Collections.Generic.List[string]
-            foreach ($l in $lines) {
-              $out.Add($l)
-              if ($l -eq $anchor) { foreach ($b in $block) { $out.Add($b) } }
-            }
-            [System.IO.File]::WriteAllText($h, (($out -join "`r`n") + "`r`n"))
-            Write-Host "patched zend_call_stack.h (+3 lines: intrin.h)"
+          if (-not (Test-Path $h)) {
+            Write-Host "zend_call_stack.h 不存在（PHP $ver 早于 8.3），跳过 intrin.h 补丁"
           } else {
-            Write-Host "PHP $ver >= 8.4，头文件自带 intrin.h，跳过"
+            $text = [System.IO.File]::ReadAllText($h)
+            if ($text -match '<intrin\.h>') {
+              Write-Host "zend_call_stack.h 已包含 intrin.h（PHP $ver），跳过"
+            } elseif ($ver -lt [version]"8.4.0") {
+              $lines = @([System.IO.File]::ReadAllLines($h))
+              $anchor = $lines | Where-Object { $_ -match '^\s*#\s*include\s+"zend_portability\.h"' } | Select-Object -First 1
+              if (-not $anchor) { throw "anchor (include ""zend_portability.h"") not found in $h" }
+
+              $block = @(
+                '#if defined(_MSC_VER)',
+                '# include <intrin.h> /* patched: PHP 8.3 缺此 include，clang 下 _AddressOfReturnAddress 无声明 */',
+                '#endif'
+              )
+              $out = New-Object System.Collections.Generic.List[string]
+              foreach ($l in $lines) {
+                $out.Add($l)
+                if ($l -eq $anchor) { foreach ($b in $block) { $out.Add($b) } }
+              }
+              [System.IO.File]::WriteAllText($h, (($out -join "`r`n") + "`r`n"))
+              Write-Host "patched zend_call_stack.h (+3 lines: intrin.h)"
+            } else {
+              Write-Host "PHP $ver >= 8.4，头文件自带 intrin.h，跳过"
+            }
           }
 
           # ---------- (2) zend_portability.h：ZEND_FASTCALL 让 clang 也用 __vectorcall ----------
@@ -265,8 +270,10 @@ jobs:
           }
 
           # 自证：把关键行打进日志，方便确认补丁真的写进去了
-          Select-String -Path $h -Pattern 'intrin\.h|_AddressOfReturnAddress' |
-            ForEach-Object { Write-Host ("  zend_call_stack.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          if (Test-Path $h) {
+            Select-String -Path $h -Pattern 'intrin\.h|_AddressOfReturnAddress' |
+              ForEach-Object { Write-Host ("  zend_call_stack.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          }
           Select-String -Path $p -Pattern 'define ZEND_FASTCALL' |
             ForEach-Object { Write-Host ("  zend_portability.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
