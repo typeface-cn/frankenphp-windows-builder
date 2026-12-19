@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r16 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r17 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted: no pdb/exp/res/def/tool-exe in zip) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -1115,18 +1115,29 @@ jobs:
           $dist = $env:DIST
           $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows\bin"
 
-          # 1) 自家编出来的 PHP：php.exe、php7ts.dll、ext\*.dll、导入库
-          Copy-Item -Path (Join-Path $env:PHP_BIN "*") -Destination $dist -Recurse -Force
+          # 1) 只按名字取需要的文件。
+          #    x64\Release_TS 里除产物外还有一堆中间件（*.pdb / *.exp / *.res / *.def / *.lib / *.manifest /
+          #    resp\*.txt），整目录拷会把几百 MB 垃圾带进压缩包 —— 这里逐个点名取。
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          foreach ($f in @("php.exe", "php7ts.dll")) {
+            Copy-Item (Join-Path $env:PHP_BIN $f) -Destination $dist -Force
+          }
+          $extSrc = Join-Path $env:PHP_BIN "ext"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dist "ext") | Out-Null
+          Get-ChildItem $extSrc -File -Filter *.dll | ForEach-Object { Copy-Item $_.FullName (Join-Path $dist "ext") -Force }
 
-          # 1b) 运行期还要 deps\bin 里的第三方 dll（libcrypto/libssl、icu*、libpq、nghttp2 …），
-          #     官方 zip 也是这么拼出来的；pdb 不要
+          # 1b) deps\bin 里只拿运行期 dll：命令行工具（openssl.exe/genrb.exe/gio.exe …）、pdb，
+          #     以及 *_debug / enchant / glib-gio 这套开发期依赖一律不进包
           $depsBin = Join-Path $env:PHP_DEPS "bin"
-          Get-ChildItem $depsBin -File | Where-Object { $_.Extension -ne ".pdb" } |
-            ForEach-Object { Copy-Item $_.FullName (Join-Path $dist $_.Name) -Force }
+          $skipDll = '(?i)(_debug\.dll$|^libenchant|^libexslt\.dll$|^libxslt\.dll$|^gio-2\.dll$|^glib-2\.dll$|^gobject-2\.dll$|^gmodule-2\.dll$|^gthread-2\.dll$)'
+          $depsCopied = 0
+          Get-ChildItem $depsBin -File -Filter *.dll | Where-Object { $_.Name -notmatch $skipDll } |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $dist $_.Name) -Force; $depsCopied++ }
+          Write-Host "deps dll: $depsCopied"
           $sasl = Join-Path $depsBin "sasl2"
           if (Test-Path $sasl) { Copy-Item $sasl (Join-Path $dist "sasl2") -Recurse -Force }
 
-          # 1c) dev\：导入库，布局跟官方包一致
+          # 1c) dev\：导入库只放在 dev\ 下，不散落到根目录
           New-Item -ItemType Directory -Force -Path (Join-Path $dist "dev") | Out-Null
           foreach ($lib in @("php7ts.lib", "php7embed.lib")) {
             Copy-Item (Join-Path $env:PHP_BIN $lib) (Join-Path $dist ("dev\" + $lib)) -Force
@@ -1390,9 +1401,25 @@ jobs:
             Pop-Location
           }
 
-          # ---------- 5) 打包 ----------
+          # ---------- 5) 兜底清理：任何构建中间件都不许进包 ----------
+          $allowExe = @("php.exe", "frankenphp.exe")
+          $junk = @(Get-ChildItem $dist -Recurse -File | Where-Object {
+            $_.Extension -in @(".pdb", ".exp", ".res", ".def", ".ilk", ".obj", ".iobj", ".ipdb", ".manifest", ".bat") -or
+            ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev") -or
+            ($_.Extension -ieq ".exe" -and $allowExe -notcontains $_.Name)
+          })
+          if ($junk.Count -gt 0) {
+            $junk | ForEach-Object { Write-Host ("  purge: " + $_.FullName.Substring($dist.Length + 1)) }
+            $junk | Remove-Item -Force
+          }
+          Write-Host "purged $($junk.Count) intermediate file(s)"
+
+          # ---------- 6) 打包 ----------
           Compress-Archive -Path (Join-Path $dist "*") -DestinationPath "$env:DIST.zip" -Force
-          Get-ChildItem $dist | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          $all = @(Get-ChildItem $dist -Recurse -File)
+          Write-Host ("dist: {0} files, {1:N1} MB" -f $all.Count, (($all | Measure-Object Length -Sum).Sum / 1MB))
+          Write-Host ("  root: " + ((Get-ChildItem $dist -File | ForEach-Object { $_.Name }) -join ", "))
+          Write-Host ("  ext:  " + ((Get-ChildItem (Join-Path $dist 'ext') -File | ForEach-Object { $_.Name }) -join ", "))
           Write-Host ("zip: {0:N1} MB" -f ((Get-Item "$env:DIST.zip").Length / 1MB))
 
       - name: Upload artifact
