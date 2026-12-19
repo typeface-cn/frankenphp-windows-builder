@@ -1,0 +1,673 @@
+# 专门编译「PHP 7.4 + FrankenPHP」Windows x64 的独立工作流（与编 8.x 的那份 windows.yaml 互不影响）
+#
+# 用法：放到仓库的 .github/workflows/windows-php74.yaml，手动 Run workflow（php_version 默认 7.4.33），
+#       或推送 v*.*.* tag。产物：frankenphp.exe（静态链接 php7ts.lib / php7embed.lib）+ 整份 PHP 7.4 发行包。
+#
+# 与 8.x 版的差别（都是 7.4 特有，下面各步骤已处理）：
+#   1. 7.4 早已归档：包只在 windows.php.net/downloads/releases/archives/ 下，文件名是 vc15 而不是 vs16/vs17，
+#      库名是 php7ts.lib（devel pack 的 lib/ 里）与 php7embed.lib（运行包根目录）→ 下载与链接参数都改成 php7。
+#   2. 与 clang 的两处冲突（PHP 8.4 才修好）在 7.4 上同样存在：
+#        * zend_portability.h 只在非 clang 时 include <intrin.h>（7.4 没有 zend_call_stack.h，但一并补上更稳）
+#        * ZEND_FASTCALL 在 clang 下退化成空宏，而 php7ts.lib 里只有 vectorcall 修饰名（_emalloc@@8）
+#      → “Patch PHP headers for clang” 一步按 PHP 8.4 的写法补齐。
+#   3. frankenphp v1.14.x 的 C 层只覆盖 PHP 8.2+，7.4 比 8.0 又少一批 API（zend_result、zend_hash_release、
+#      ZVAL_STRINGL_FAST、RETURN_THROWS、Z_PARAM_*_OR_NULL、zend_argument_*、zend_is_unwind_exit），
+#      并且 arPacked / php_module_startup 参数个数 / zend_atomic 等也都不一样
+#      → “Patch FrankenPHP sources for PHP 7.4” 一步生成 frankenphp_php74_compat.h、打源码补丁并改写 arginfo。
+#   4. 7.4 的 EG(vm_interrupt) / EG(timed_out) 是 zend_bool（unsigned char），不是 8.2 的 zend_atomic_bool，
+#      也不是 8.1 的 bool → 原子读写退化为普通读写（7.4 本来也没有 zend_atomic.h）。
+#
+# 降级说明（7.4 缺而这些 API 是 8.1/8.0 新增，行为上等价或更保守）：
+#   * zend_argument_value_error / zend_value_error → zend_type_error（7.4 没有 ValueError 类）
+#   * zend_is_unwind_exit → 恒 false（7.4 没有 Zend\UnwindExit）
+#   * zend_hash_release → 与 8.0 实现一致：refcount>1 减引用，否则 destroy
+#   * arginfo 里 WITH_DEFAULT_VALUE / TYPE_MASK 的默认值与联合类型信息会丢掉（只影响反射展示，不影响调用）
+
+name: Build FrankenPHP for Windows (PHP 7.4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      frankenphp_ref:
+        description: "FrankenPHP 源码 ref（tag / 分支 / commit）"
+        type: string
+        default: "v1.14.2"
+      php_version:
+        description: "PHP 7.4 for Windows 完整版本号，如 7.4.33；latest 表示最新 7.4.x"
+        type: string
+        default: "7.4.33"
+      release_tag:
+        description: "可选：构建完成后上传到本仓库的某个 Release tag（留空则只产出 artifact）"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Release 上传需要写权限；只跑 artifact 时可改成 contents: read
+permissions:
+  contents: write
+
+env:
+  CC: clang
+  CXX: clang++
+  CGO_ENABLED: "1"
+  GOTOOLCHAIN: local
+  # 与官方一致：精简 Caddy 内置存储/数据库模块
+  GOFLAGS: "-tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
+  # 7.4 只在归档目录里
+  PHP_BASE_URL: "https://windows.php.net/downloads/releases/archives"
+  FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.2' }}
+  PHP_VERSION_WANT: ${{ inputs.php_version || '7.4.33' }}
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ inputs.php_version || '7.4.33' }}-x86_64
+
+jobs:
+  build:
+    name: Windows x64 (PHP 7.4)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      # 版本标记：日志里出现这一行，才说明跑的是这份文件（排查“改了没生效”用）
+      - name: Workflow revision
+        shell: pwsh
+        run: |
+          Write-Host "windows-php74.yaml rev r1 - PHP 7.4 only: archives+vc15 download, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), php74 compat header (zend_result / hash_release / ZVAL_STRINGL_FAST / RETURN_THROWS / Z_PARAM_*_OR_NULL), arginfo 7.4 rewrite"
+
+      - name: Checkout FrankenPHP sources
+        uses: actions/checkout@v4
+        with:
+          repository: php/frankenphp
+          ref: ${{ env.FRANKENPHP_REF }}
+          path: frankenphp
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure Git
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            frankenphp/go.sum
+            frankenphp/caddy/go.sum
+
+      - name: Resolve FrankenPHP version
+        id: version
+        shell: bash
+        run: |
+          ref="${FRANKENPHP_REF}"
+          if [[ "$ref" == v* ]]; then version="${ref#v}"; else version="$ref"; fi
+          if [[ ! "$version" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid frankenphp_ref: $ref"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # 跑 vcpkg 之前先把 vcpkg 仓库对齐 vcpkg.json 里的 baseline，
+      # 否则 runner 预装的 vcpkg 版本太旧，brotli/pthreads 的 port 脚本会对不上
+      - name: Sync vcpkg with baseline
+        working-directory: frankenphp
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --quiet origin $baseline
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout --quiet $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install vcpkg libraries (brotli, pthreads)
+        working-directory: frankenphp
+        shell: pwsh
+        run: vcpkg install
+
+      - name: Download watcher
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = gh release list --repo e-dant/watcher --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName'
+          Write-Host "watcher: $tag"
+          gh release download $tag --repo e-dant/watcher --pattern "*x86_64-pc-windows-msvc.tar" -O watcher.tar
+          tar -xf watcher.tar -C $env:GITHUB_WORKSPACE
+          Rename-Item -Path "$env:GITHUB_WORKSPACE\x86_64-pc-windows-msvc" -NewName "watcher"
+
+      # 下载 PHP 7.4 官方 Windows x64 运行时包 + devel pack（含 php7embed.lib / php7ts.lib / 头文件）
+      # 7.4 的文件名是 Win32-vc15-x64（不是 vs1x），且只在 archives 目录下
+      - name: Download PHP 7.4 for Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $page = Invoke-WebRequest -Uri "$env:PHP_BASE_URL/"
+          # 形如 php-7.4.33-Win32-vc15-x64.zip；重打包版本会带 -1 之类的后缀；nts 版本不会命中（它多一个 -nts）
+          $pattern = '^php-(\d+)\.(\d+)\.(\d+)(?:-(\d+))?-Win32-(v[sc]\d+)-x64\.zip$'
+
+          $candidates = foreach ($href in $page.Links.Href) {
+            $leaf = ($href -split '/')[-1]   # 兼容相对链接与绝对链接
+            if ($leaf -match $pattern) {
+              $build = 0
+              if ($Matches[4]) { $build = [int]$Matches[4] }
+              [pscustomobject]@{
+                Name  = $leaf
+                Major = [int]$Matches[1]
+                Minor = [int]$Matches[2]
+                Patch = [int]$Matches[3]
+                Build = $build
+                Vs    = $Matches[5]
+              }
+            }
+          }
+          $candidates = $candidates | Where-Object { $_.Major -eq 7 -and $_.Minor -eq 4 }
+          if (-not $candidates) { throw "no PHP 7.4 zip found at $env:PHP_BASE_URL/" }
+
+          $want = $env:PHP_VERSION_WANT
+          if ($want -eq 'latest') {
+            $picked = $candidates | Sort-Object Patch, Build | Select-Object -Last 1
+          } elseif ($want -match '^\d+\.\d+\.\d+$') {
+            $picked = $candidates | Where-Object { "$($_.Major).$($_.Minor).$($_.Patch)" -eq $want } |
+                      Sort-Object Build | Select-Object -Last 1
+          } else {
+            throw "php_version 只支持 7.4.y 形式的完整版本号或 latest，收到：$want"
+          }
+          if (-not $picked) { throw "PHP $want not found at $env:PHP_BASE_URL/ (7.4 只有 archives 里有)" }
+
+          $ver = "$($picked.Major).$($picked.Minor).$($picked.Patch)"
+          $suffix = if ($picked.Build -gt 0) { "-$($picked.Build)" } else { "" }
+          $phpZip = "php-$ver$suffix-Win32-$($picked.Vs)-x64.zip"
+          $develZip = "php-devel-pack-$ver$suffix-Win32-$($picked.Vs)-x64.zip"
+          Write-Host "PHP: $phpZip"
+
+          $phpBin = Join-Path $env:GITHUB_WORKSPACE "php"
+          $develRoot = Join-Path $env:GITHUB_WORKSPACE "php-devel"
+          New-Item -ItemType Directory -Force -Path $phpBin, $develRoot | Out-Null
+
+          Invoke-WebRequest -Uri "$env:PHP_BASE_URL/$phpZip" -OutFile "$env:TEMP\php.zip"
+          Expand-Archive -Path "$env:TEMP\php.zip" -DestinationPath $phpBin -Force
+
+          Invoke-WebRequest -Uri "$env:PHP_BASE_URL/$develZip" -OutFile "$env:TEMP\php-devel.zip"
+          Expand-Archive -Path "$env:TEMP\php-devel.zip" -DestinationPath $develRoot -Force
+          $phpDevel = (Get-ChildItem $develRoot -Directory | Select-Object -First 1).FullName
+
+          # 7.4 的 embed 库在运行包根目录，ts 导入库在 devel pack 的 lib/ 下（不是 8.1+ 的 lib/php8ts.lib 布局差异）
+          foreach ($f in @("$phpBin\php7embed.lib", "$phpDevel\lib\php7ts.lib", "$phpDevel\include\main\php.h")) {
+            if (-not (Test-Path $f)) { throw "missing PHP artifact: $f" }
+          }
+
+          "PHP_BIN=$phpBin" >> $env:GITHUB_ENV
+          "PHP_DEVEL=$phpDevel" >> $env:GITHUB_ENV
+          "PHP_VERSION_RESOLVED=$ver" >> $env:GITHUB_ENV
+
+      # PHP 8.4 之前的头文件对 clang 有“刻意排除”，MSVC 下都能过、clang 下必挂，7.4 同样如此：
+      #
+      #  (1) Zend/zend_portability.h:  `#if defined(ZEND_WIN32) && !defined(__clang__)` → clang 下不引入 intrin.h。
+      #      7.4 没有 zend_call_stack.h（8.3 才引入），但补上 intrin.h 无害且能防住其他内建函数调用，
+      #      写法与 PHP 8.4 一致：让需要它的头文件显式 include。
+      #
+      #  (2) Zend/zend_portability.h:  `ZEND_FASTCALL` 只在“非 clang”时定义为 __vectorcall，
+      #      clang 下退化成空宏，所有 ZEND_API 函数的调用变成未修饰名 _emalloc / zend_hash_destroy；
+      #      而 php7ts.lib（php7ts.dll 的导入库）里只有 vectorcall 修饰名（_emalloc@@8 / _safe_emalloc@@24），
+      #      于是链接期报一大片：undefined symbol: __declspec(dllimport) zend_hash_destroy / _emalloc ...
+      #      修法（8.4 已去掉 !defined(__clang__)）：clang 也用 __vectorcall。
+      #
+      # 两个补丁都只改本地解包出来的 devel pack 头文件，不动 frankenphp 源码，且幂等。
+      - name: Patch PHP headers for clang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = [version]$env:PHP_VERSION_RESOLVED
+          $p = Join-Path $env:PHP_DEVEL "include\Zend\zend_portability.h"
+          if (-not (Test-Path $p)) { throw "not found: $p" }
+
+          # ---------- (1) include <intrin.h> 的门槛去掉 clang 排除 ----------
+          $pt = [System.IO.File]::ReadAllText($p)
+          $oldIntrin = '#if defined(ZEND_WIN32) && !defined(__clang__)'
+          if ($pt.Contains($oldIntrin)) {
+            $pt = $pt.Replace($oldIntrin, '#if defined(ZEND_WIN32) /* patched: clang 也要 intrin.h */')
+            [System.IO.File]::WriteAllText($p, $pt)
+            Write-Host "patched zend_portability.h: include <intrin.h> 不再排除 clang"
+          } elseif ($pt.Contains('<intrin.h>')) {
+            Write-Host "zend_portability.h 已经无条件包含 intrin.h（PHP $ver）"
+          } else {
+            Write-Host "zend_portability.h 里没有 intrin.h 相关门槛，跳过"
+          }
+
+          # ---------- (2) ZEND_FASTCALL 让 clang 也用 __vectorcall ----------
+          $pt = [System.IO.File]::ReadAllText($p)
+          $oldFastcall = '_MSC_VER >= 1800 && !defined(__clang__)'
+          if ($pt.Contains($oldFastcall)) {
+            [System.IO.File]::WriteAllText($p, $pt.Replace($oldFastcall, '_MSC_VER >= 1800'))
+            Write-Host "patched zend_portability.h: ZEND_FASTCALL -> __vectorcall (clang 也生效)"
+          } else {
+            Write-Host "zend_portability.h 的 ZEND_FASTCALL 无需补丁"
+          }
+
+          # 自证：把关键行打进日志，方便确认补丁真的写进去了
+          Select-String -Path $p -Pattern 'define ZEND_FASTCALL|include <intrin.h>|patched: clang' |
+            ForEach-Object { Write-Host ("  zend_portability.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      # PHP 7.4 兼容：frankenphp v1.14.x 的 C 层只覆盖 8.2+，降到 7.4 差的东西比 8.0 还多一层，
+      # 这里一次性补齐（本工作流只编 7.4，所以不打 PHP_VERSION_ID 分支，直接按 7.4 写死）。
+      #   1) frankenphp.h 的原子块：7.4 没有 Zend/zend_atomic.h，EG(vm_interrupt) 是 zend_bool
+      #   2) frankenphp.h 尾部：ZEND_HASH_MAP_FOREACH_PTR（8.2 才有）、PHP_MODULE_STARTUP_EXTRA_ARG（7.4 是 3 参）
+      #   3) frankenphp.c：TSRMLS main cache、autoglobals、GracefulExit、interned、zend_stream_open、primary_script
+      #   4) types.c：packed 数组在 7.4 里存整条 Bucket，zval 在 arData[index].val（不能写成 (zval*)arData + i）
+      #   5) frankenphp_arginfo.h：7.4 没有 *_WITH_DEFAULT_VALUE / *_TYPE_MASK 系列宏，降级成 4 参形式
+      - name: Patch FrankenPHP sources for PHP 7.4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = Join-Path $env:GITHUB_WORKSPACE "frankenphp"
+          $c = Join-Path $repo "frankenphp.c"
+          $h = Join-Path $repo "frankenphp.h"
+          $t = Join-Path $repo "types.c"
+          $ai = Join-Path $repo "frankenphp_arginfo.h"
+          $compat = Join-Path $repo "frankenphp_php74_compat.h"
+          foreach ($f in @($c, $h, $t, $ai)) { if (-not (Test-Path $f)) { throw "not found: $f" } }
+
+          $ct = [System.IO.File]::ReadAllText($c)
+          if ($ct.Contains('frankenphp_php74_compat.h')) {
+            Write-Host "frankenphp 源码已打过 7.4 补丁，跳过"
+            exit 0
+          }
+          $nl = if ($ct.Contains("`r`n")) { "`r`n" } else { "`n" }
+
+          # ---------- 1) 生成兼容头 ----------
+          $hdr = @(
+            '/* frankenphp_php74_compat.h - 让 frankenphp v1.14.x 在 PHP 7.4 上编译（本文件由 CI 生成） */',
+            '#ifndef FRANKENPHP_PHP74_COMPAT_H',
+            '#define FRANKENPHP_PHP74_COMPAT_H',
+            '',
+            '/* (1) 8.0 才把 SUCCESS/FAILURE 换成 zend_result，7.4 只有 int */',
+            'typedef int zend_result;',
+            '',
+            '/* (2) 7.4 的 zend_hash_release 不存在，按 8.0 的实现顶（引用计数>1 减引用，否则销毁） */',
+            'static zend_always_inline void frankenphp_php74_hash_release(zend_array *ht) {',
+            '  if (GC_REFCOUNT(ht) > 1) {',
+            '    GC_DELREF(ht);',
+            '  } else {',
+            '    zend_hash_destroy(ht);',
+            '  }',
+            '}',
+            '#define zend_hash_release(ht) frankenphp_php74_hash_release(ht)',
+            '',
+            '/* (3) 8.0 的 ZVAL_STRINGL_FAST / ZEND_UNREACHABLE */',
+            '#define ZVAL_STRINGL_FAST(zv, s, len) ZVAL_STRINGL(zv, s, len)',
+            '#ifndef ZEND_UNREACHABLE',
+            '#define ZEND_UNREACHABLE() abort()',
+            '#endif',
+            '',
+            '/* (4) 7.4 没有 RETURN_THROWS；这些函数都是 PHP_FUNCTION（返回 void），',
+            ' *     抛出异常后必须 return，否则会继续往下跑 */',
+            '#ifndef RETURN_THROWS',
+            '#define RETURN_THROWS() do { return; } while (0)',
+            '#endif',
+            '',
+            '/* (5) 8.0 的 zend_argument_* 系列：7.4 只有 zend_type_error（没有 ValueError 类） */',
+            '#define zend_argument_type_error(arg_num, ...) zend_type_error(__VA_ARGS__)',
+            '#define zend_argument_value_error(arg_num, ...) zend_type_error(__VA_ARGS__)',
+            '#define zend_value_error(...) zend_type_error(__VA_ARGS__)',
+            '',
+            '/* (6) 8.0 的 *_OR_NULL 参数宏，用 7.4 的 _EX 形式补 */',
+            '#ifndef Z_PARAM_STR_OR_NULL',
+            '#define Z_PARAM_STR_OR_NULL(dest) Z_PARAM_STR_EX(dest, 1, 0)',
+            '#endif',
+            '#ifndef Z_PARAM_LONG_OR_NULL',
+            '#define Z_PARAM_LONG_OR_NULL(dest, is_null) Z_PARAM_LONG_EX(dest, is_null, 0, 0)',
+            '#endif',
+            '',
+            '/* (7) TSRMLS 的 main cache 宏是 8.1 才有的；php7embed.lib 已经定义了 _tsrm_ls_cache，',
+            ' *     frankenphp.c 里只需要一个 extern 声明（源码里那行先 define 再被 Reconcile 步骤改成 extern） */',
+            '#ifndef TSRMLS_MAIN_CACHE_EXTERN',
+            '#define TSRMLS_MAIN_CACHE_EXTERN() TSRMLS_CACHE_EXTERN()',
+            '#endif',
+            '#ifndef TSRMLS_MAIN_CACHE_DEFINE',
+            '#define TSRMLS_MAIN_CACHE_DEFINE() TSRMLS_CACHE_DEFINE()',
+            '#endif',
+            '',
+            '/* (8) Zend\GracefulExit / Zend\UnwindExit 都是 8.1 引入的异常类，7.4 不存在 */',
+            'static zend_always_inline bool frankenphp_php74_is_graceful_exit(',
+            '    const zend_object *ex) {',
+            '  (void)ex;',
+            '  return false;',
+            '}',
+            '#define zend_is_graceful_exit(ex) frankenphp_php74_is_graceful_exit(ex)',
+            'static zend_always_inline bool frankenphp_php74_is_unwind_exit(',
+            '    const zend_object *ex) {',
+            '  (void)ex;',
+            '  return false;',
+            '}',
+            '#define zend_is_unwind_exit(ex) frankenphp_php74_is_unwind_exit(ex)',
+            '',
+            '/* (9) 8.1 把 _ENV / _SERVER / _REQUEST 做成了 interned 常量 ZEND_STR_AUTOGLOBAL_*，',
+            ' *     7.4 没有，退回按内容比较（比较对象是 auto global 的名字） */',
+            '#define FRANKENPHP_AUTOGLOBAL_ENV(name) zend_string_equals_literal(name, "_ENV")',
+            '#define FRANKENPHP_AUTOGLOBAL_SERVER(name) zend_string_equals_literal(name, "_SERVER")',
+            '#define FRANKENPHP_AUTOGLOBAL_REQUEST(name) zend_string_equals_literal(name, "_REQUEST")',
+            '',
+            '#endif'
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($compat, $hdr + "`n")
+          Write-Host "wrote frankenphp_php74_compat.h"
+
+          # ---------- 2) frankenphp.c / frankenphp.h 补丁（锚点精确替换，找不到就报错） ----------
+          $pairs = @(
+            @{ what = 'insert-compat-include';
+               old = (@('#if defined(PHP_WIN32) && defined(ZTS)') -join $nl);
+               new = (@('#include "frankenphp_php74_compat.h"', '', '#if defined(PHP_WIN32) && defined(ZTS)') -join $nl) },
+            @{ what = 'autoglobals-1';
+               old = (@('  zend_auto_global *auto_global;',
+                        '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    zval *value;',
+                        '    if (auto_global->name == _env || !auto_global->auto_global_callback ||') -join $nl);
+               new = (@('  zend_auto_global *auto_global;',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    zval *value;',
+                        '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name) ||',
+                        '        !auto_global->auto_global_callback ||') -join $nl) },
+            @{ what = 'autoglobals-2';
+               old = (@('  zend_auto_global *auto_global;',
+                        '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
+                        '  zend_string *_server = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_SERVER);',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    if (auto_global->name == _env) {',
+                        '      /* skip $_ENV */',
+                        '    } else if (auto_global->name == _server) {') -join $nl);
+               new = (@('  zend_auto_global *auto_global;',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name)) {',
+                        '      /* skip $_ENV */',
+                        '    } else if (FRANKENPHP_AUTOGLOBAL_SERVER(auto_global->name)) {') -join $nl) },
+            @{ what = 'autoglobals-request';
+               old = (@('      if (auto_global->name == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST) &&') -join $nl);
+               new = (@('      if (FRANKENPHP_AUTOGLOBAL_REQUEST(auto_global->name) &&') -join $nl) },
+            @{ what = 'init-existing-interned';
+               old = (@('  return zend_string_init_existing_interned(str, size, permanent);') -join $nl);
+               new = (@('  /* 7.4 没有 existing 版本：worker 线程里不写 interned 表，返回普通字符串 */',
+                        '  return zend_string_init(str, size, 0);') -join $nl) },
+            @{ what = 'set-request-storage-handlers';
+               old = (@('    zend_interned_strings_set_request_storage_handlers(',
+                        '        zend_new_interned_string, frankenphp_init_interned,',
+                        '        zend_string_init_existing_interned);') -join $nl);
+               new = (@('    /* 7.4 的 setter 只有 2 个参数 */',
+                        '    zend_interned_strings_set_request_storage_handlers(',
+                        '        zend_new_interned_string, frankenphp_init_interned);') -join $nl) },
+            @{ what = 'zend_stream_open';
+               old = (@('  zend_result result = zend_stream_open(file_handle);') -join $nl);
+               new = (@('  /* 7.4 的 zend_stream_open 是 2 参，且 zend_file_handle.filename 还是 const char *',
+                        '   * （8.1 起才改成 zend_string *） */',
+                        '  zend_result result =',
+                        '      zend_stream_open(file_handle->filename, file_handle);') -join $nl) },
+            @{ what = 'primary_script';
+               old = (@('      file_handle.primary_script = 1;') -join $nl);
+               new = (@('      /* 7.4 的 zend_file_handle 没有 primary_script 字段 */') -join $nl) }
+          )
+
+          foreach ($p in $pairs) {
+            if (-not $ct.Contains($p.old)) { throw ("anchor not found in frankenphp.c: " + $p.what) }
+            $ct = $ct.Replace($p.old, $p.new)
+          }
+          [System.IO.File]::WriteAllText($c, $ct)
+          Write-Host "patched frankenphp.c: 7.4 shims (TSRMLS / autoglobals / graceful_exit / interned / zend_stream_open / primary_script)"
+
+          # frankenphp.h：原子类型 + 尾部宏
+          $ht = [System.IO.File]::ReadAllText($h)
+          $hatomic = @(
+            @{ what = 'atomic-zend-bool';
+               old = (@('#if PHP_VERSION_ID >= 80700', 'typedef atomic_bool frankenphp_atomic_bool;') -join $nl);
+               new = (@('#if PHP_VERSION_ID < 80000',
+                        '/* 7.4 没有 Zend/zend_atomic.h，EG(vm_interrupt)/EG(timed_out) 是 zend_bool（unsigned char），',
+                        ' * 原子读写退化为普通读写（7.4 值本来就是单字节，够用） */',
+                        'typedef zend_bool frankenphp_atomic_bool;',
+                        '#define frankenphp_atomic_bool_load(obj) (*(obj))',
+                        '#define frankenphp_atomic_bool_store(obj, desired) (*(obj) = (desired))',
+                        '#elif PHP_VERSION_ID >= 80700',
+                        'typedef atomic_bool frankenphp_atomic_bool;') -join $nl) }
+          )
+          foreach ($p in $hatomic) {
+            if (-not $ht.Contains($p.old)) { throw ("anchor not found in frankenphp.h: " + $p.what) }
+            $ht = $ht.Replace($p.old, $p.new)
+          }
+          if (-not $ht.Contains('ZEND_HASH_MAP_FOREACH_PTR')) { throw "ZEND_HASH_MAP_FOREACH_PTR 未出现，frankenphp.h 结构与预期不符" }
+          $tail = @(
+            '',
+            '/* ---- CI: PHP 7.4 兼容（由 windows-php74.yaml 追加） ---- */',
+            '#if PHP_VERSION_ID < 80200',
+            '#include <Zend/zend_hash.h>',
+            '/* 8.2 才有的宏：7.4/8.0/8.1 用 ZEND_HASH_FOREACH_PTR（packed 数组仍是 Bucket 数组，语义一致） */',
+            '#ifndef ZEND_HASH_MAP_FOREACH_PTR',
+            '#define ZEND_HASH_MAP_FOREACH_PTR(ht, _ptr) ZEND_HASH_FOREACH_PTR(ht, _ptr)',
+            '#endif',
+            '/* 7.4/8.0/8.1 的 php_module_startup 是 3 参，第三个必须 >= 1，否则模块不会被注册 */',
+            '#define PHP_MODULE_STARTUP_EXTRA_ARG , 1',
+            '#endif'
+          ) -join "`n"
+          if (-not $ht.Contains('PHP_MODULE_STARTUP_EXTRA_ARG')) {
+            [System.IO.File]::WriteAllText($h, $ht + "`n" + $tail + "`n")
+            Write-Host "patched frankenphp.h: atomic(zend_bool) + ZEND_HASH_MAP_FOREACH_PTR + PHP_MODULE_STARTUP_EXTRA_ARG"
+          } else {
+            Write-Host "frankenphp.h 尾部宏已存在，跳过"
+          }
+
+          # ---------- 3) types.c：packed 数组取元素 ----------
+          $tt = [System.IO.File]::ReadAllText($t)
+          $tnl = if ($tt.Contains("`r`n")) { "`r`n" } else { "`n" }
+          $oldPack = (@('    return &ht->arPacked[index];') -join $tnl)
+          if (-not $tt.Contains($oldPack)) { throw "anchor not found in types.c: arPacked" }
+          # 7.4 的 packed 数组仍然存整条 Bucket（24 字节/元素），zval 在 arData[index].val。
+          # 不能写成 (zval*)ht->arData + index —— 步长会按 16 算，取到错位数据。
+          $tt = $tt.Replace($oldPack, (@('    return &ht->arData[index].val; /* patched: 7.4 的 packed 数组存 Bucket */') -join $tnl))
+          [System.IO.File]::WriteAllText($t, $tt)
+          Write-Host "patched types.c: arPacked -> arData[index].val"
+
+          # ---------- 4) arginfo：7.4 没有 WITH_DEFAULT_VALUE / TYPE_MASK 系列 ----------
+          $at = [System.IO.File]::ReadAllText($ai)
+          $at = [regex]::Replace($at,
+            'ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*"[^"]*"\s*\)',
+            'ZEND_ARG_TYPE_INFO($1, $2, $3, $4)')
+          $at = [regex]::Replace($at,
+            'ZEND_ARG_TYPE_MASK\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,[^)]*\)',
+            'ZEND_ARG_INFO($1, $2)')
+          $at = [regex]::Replace($at,
+            'ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*,[^)]*\)',
+            'ZEND_BEGIN_ARG_INFO_EX($1, $2, $3, 0)')
+          if ($at -match 'WITH_DEFAULT_VALUE|ZEND_ARG_TYPE_MASK|RETURN_TYPE_MASK_EX') {
+            throw "arginfo 里还有 7.4 不存在的宏，改写不完整"
+          }
+          [System.IO.File]::WriteAllText($ai, $at)
+          Write-Host "patched frankenphp_arginfo.h: 7.4 形式（去掉默认值/联合类型）"
+
+          # 自证：把补丁后的关键行打进日志
+          Select-String -Path $c -Pattern 'frankenphp_php74_compat.h|FRANKENPHP_AUTOGLOBAL_|zend_stream_open\(' |
+            ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $h -Pattern 'typedef zend_bool frankenphp_atomic_bool|PHP_MODULE_STARTUP_EXTRA_ARG|ZEND_HASH_MAP_FOREACH_PTR' |
+            ForEach-Object { Write-Host ("  frankenphp.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $t -Pattern 'arData\[index\]\.val' |
+            ForEach-Object { Write-Host ("  types.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      # 老版本（含 7.4）的 php7embed.lib 里通常没有 sapi\cli 的 LTCG 成员，这一步会打印 nothing to strip，
+      # 但保留逻辑：一旦某个重打包版本带上了，lld-link 会因 /GL 位码和 CRT 符号冲突而失败
+      - name: Strip LTCG CLI objects from php7embed.lib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embed = Join-Path $env:PHP_BIN "php7embed.lib"
+          $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
+          if (-not (Test-Path $llvmAr)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter llvm-ar.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $llvmAr = $found.FullName }
+          }
+          if (-not (Test-Path $llvmAr)) { throw "llvm-ar not found" }
+
+          $members = @(& $llvmAr t $embed | Where-Object { $_ -match '(\\|/)sapi(\\|/)cli(\\|/).*\.obj$' })
+          if ($members.Count -gt 0) {
+            Write-Host "removing $($members.Count) objects"
+            & $llvmAr d $embed @members
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "nothing to strip"
+          }
+
+      # php7embed.lib 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
+      # 而 frankenphp.c 在 Windows + ZTS 下也会定义同一个符号，于是 lld-link 报 duplicate symbol。
+      # 这里先用 llvm-nm 看 php7embed.lib 到底定义没定义，再决定是否把 frankenphp 那份改成 extern。
+      - name: Reconcile _tsrm_ls_cache definition
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embed = Join-Path $env:PHP_BIN "php7embed.lib"
+          $c = Join-Path $env:GITHUB_WORKSPACE "frankenphp\frankenphp.c"
+
+          $llvmNm = "C:\Program Files\LLVM\bin\llvm-nm.exe"
+          if (-not (Test-Path $llvmNm)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter llvm-nm.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $llvmNm = $found.FullName }
+          }
+
+          $definedByPhp = $null
+          if (Test-Path $llvmNm) {
+            $nmOut = & $llvmNm $embed 2>$null
+            $definedByPhp = [bool]($nmOut | Where-Object { $_ -match '\b[DdBb]\s+_tsrm_ls_cache\s*$' })
+            Write-Host "llvm-nm: _tsrm_ls_cache is defined by php7embed.lib = $definedByPhp"
+          } else {
+            # 拿不到 llvm-nm 时按版本兜底：7.4 的 php7embed.lib 已定义（实测 D _tsrm_ls_cache）
+            $definedByPhp = ([version]$env:PHP_VERSION_RESOLVED) -lt [version]"8.6.0"
+            Write-Host "llvm-nm not found; fallback by version: defined = $definedByPhp"
+          }
+
+          $text = [System.IO.File]::ReadAllText($c)
+          if ($definedByPhp) {
+            $patched = $text -replace '(?m)^TSRMLS_MAIN_CACHE_DEFINE\(\)[ \t]*\r?$', 'TSRMLS_MAIN_CACHE_EXTERN() /* patched: 定义已在 php7embed.lib(php_embed.obj) 里 */'
+            if ($patched -eq $text) { throw "frankenphp.c 里没找到 TSRMLS_MAIN_CACHE_DEFINE() 行（可能已被别的补丁改掉）" }
+            [System.IO.File]::WriteAllText($c, $patched)
+            Write-Host "frankenphp.c: TSRMLS_MAIN_CACHE_DEFINE() -> EXTERN()"
+          } else {
+            Write-Host "php7embed.lib 不定义 _tsrm_ls_cache，保留 frankenphp.c 的 DEFINE()"
+          }
+
+          Select-String -Path $c -Pattern 'TSRMLS_MAIN_CACHE_(DEFINE|EXTERN)' |
+            ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      - name: Configure build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vcpkgRoot = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows"
+          $watcherRoot = Join-Path $env:GITHUB_WORKSPACE "watcher"
+
+          foreach ($p in @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\bin"
+          )) { if (Test-Path $p) { $p >> $env:GITHUB_PATH } }
+          "$vcpkgRoot\bin" >> $env:GITHUB_PATH
+          $watcherRoot >> $env:GITHUB_PATH
+          $env:PHP_BIN >> $env:GITHUB_PATH
+
+          "PKG_CONFIG_PATH=$vcpkgRoot\lib\pkgconfig" >> $env:GITHUB_ENV
+
+          # intrin.h / ZEND_FASTCALL 两处已在 “Patch PHP headers for clang” 里改好 devel pack 头文件，这里不需要额外编译参数
+          $ver = "${{ steps.version.outputs.version }}"
+          $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
+                    "-I$env:PHP_DEVEL\include -I$env:PHP_DEVEL\include\main " +
+                    "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext"
+          "CGO_CFLAGS=$cflags" >> $env:GITHUB_ENV
+          Write-Host "CGO_CFLAGS=$cflags"
+
+          $ldflags = "-L$vcpkgRoot\lib -lbrotlienc -L$watcherRoot -llibwatcher-c " +
+                     "-L$env:PHP_BIN -L$env:PHP_DEVEL\lib -lphp7ts -lphp7embed"
+          "CGO_LDFLAGS=$ldflags" >> $env:GITHUB_ENV
+          Write-Host "CGO_LDFLAGS=$ldflags"
+
+      - name: Build frankenphp.exe
+        working-directory: frankenphp\caddy\frankenphp
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $php = $env:PHP_VERSION_RESOLVED
+          New-Item -ItemType Directory -Force -Path $env:DIST | Out-Null
+
+          $ldflags = "-extldflags=-fuse-ld=lld " +
+                     "-X 'github.com/caddyserver/caddy/v2.CustomVersion=FrankenPHP $ver PHP $php Caddy' " +
+                     "-X 'github.com/caddyserver/caddy/v2.CustomBinaryName=frankenphp' " +
+                     "-X 'github.com/caddyserver/caddy/v2/modules/caddyhttp.ServerHeader=FrankenPHP Caddy'"
+
+          go build -ldflags="$ldflags" -o "$env:DIST\frankenphp.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:DIST "frankenphp.exe"
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 真正跑一次 PHP，确认 PHP 核心（php7ts.dll）可用
+          & $exe php-cli -n -r "echo 'PHP ' . PHP_VERSION . ' OK', PHP_EOL;"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = $env:DIST
+          $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows\bin"
+
+          # 1) 整份 PHP 的 Windows 发行包一起放进去：php7ts.dll、ext\、php.ini-*、php.exe、
+          #    dev\php7ts.lib、extras\ …
+          Copy-Item -Path (Join-Path $env:PHP_BIN "*") -Destination $dist -Recurse -Force
+
+          # 2) 用自己的依赖覆盖 PHP 自带的同名文件：
+          #    brotli 必须用 vcpkg 这个版本，才和 frankenphp.exe 的导入表匹配
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "watcher\libwatcher-c.dll") (Join-Path $dist "libwatcher-c.dll") -Force
+          foreach ($dll in @("brotlienc.dll", "brotlidec.dll", "brotlicommon.dll", "pthreadVC3.dll")) {
+            Copy-Item (Join-Path $vcpkgBin $dll) (Join-Path $dist $dll) -Force
+          }
+
+          # 3) 关键文件校验（7.4 的库名是 php7ts）
+          foreach ($f in @("frankenphp.exe", "php7ts.dll", "php.ini-development", "ext\php_curl.dll", "dev\php7ts.lib")) {
+            if (-not (Test-Path (Join-Path $dist $f))) { throw "missing in dist: $f" }
+          }
+
+          # 4) 把构建期目录从 PATH 里摘掉再跑一次，证明这个目录可以独立拷到别的机器上用
+          $watcherRoot = Join-Path $env:GITHUB_WORKSPACE "watcher"
+          $env:PATH = (($env:PATH -split ';') | Where-Object {
+            $_ -and $_ -ne $env:PHP_BIN -and $_ -ne $vcpkgBin -and $_ -ne $watcherRoot
+          }) -join ';'
+
+          & (Join-Path $dist "frankenphp.exe") php-cli -n -r "echo 'packaged PHP ' . PHP_VERSION, PHP_EOL;"
+          if ($LASTEXITCODE -ne 0) { throw "packaged frankenphp.exe not self-contained (exit $LASTEXITCODE)" }
+
+          Compress-Archive -Path (Join-Path $dist "*") -DestinationPath "$env:DIST.zip" -Force
+          Get-ChildItem $dist | Select-Object Name, Length | Format-Table | Out-String | Write-Host
+          Write-Host ("zip: {0:N1} MB" -f ((Get-Item "$env:DIST.zip").Length / 1MB))
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frankenphp-windows-php7.4-x86_64
+          path: ${{ env.DIST }}.zip
+          if-no-files-found: error
+
+      - name: Upload to GitHub Release
+        if: env.RELEASE_TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $asset = "$env:DIST.zip"
+          $name = "frankenphp-windows-php7.4-x86_64.zip"
+          Copy-Item $asset (Join-Path $env:TEMP $name) -Force
+          gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
