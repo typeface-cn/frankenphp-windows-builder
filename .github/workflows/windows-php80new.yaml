@@ -99,7 +99,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php80.yaml rev r4 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.0 source-compat (single step, 9 hunks: <8.2 shims + 8.0-only) + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows-php80.yaml rev r5 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.0 source-compat (single step, 9 hunks: <8.2 shims + 8.0-only) + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -990,7 +990,7 @@ jobs:
             $cfgArgs = @(
               # SAPI：CLI + embed（FrankenPHP 用）+ phpdbg（官方包带 phpdbg.exe / php8phpdbg.dll /
               #       ext\php_phpdbg_webhelper.dll）；CGI、Apache 两支不编（CVE-2024-4577 那一类只在 CGI）
-              "--enable-cli", "--enable-embed", "--enable-zts", "--disable-cgi",
+              "--enable-cli", "--enable-cli-win32", "--enable-embed", "--enable-zts", "--disable-cgi",
               "--enable-phpdbg", "--enable-phpdbgs", "--enable-phpdbg-webhelper=shared",
               # 核心 / 语言层
               "--enable-pdo", "--enable-mbstring=shared", "--enable-mbregex", "--enable-zip",
@@ -1099,13 +1099,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "自家编的 php.exe 跑不起来" }
           & (Join-Path $out "php.exe") -n -r "echo 'patched PHP ', PHP_VERSION, ' OK', PHP_EOL;"
 
-          # 官方 zip 里还有 php-win.exe（不带控制台窗口的 CLI）和 deplister.exe（依赖检查工具）。
-          # nmake 的默认 all 目标不建这两个，单独点名建一次；建不出来不算失败，Assemble 里只是少两个文件。
-          foreach ($t in @("php-win.exe", "deplister.exe")) {
-            & cmd /c "nmake /nologo $t" 2>&1 | Out-Null
-            if (Test-Path (Join-Path $out $t)) { Write-Host "extra target built: $t" }
-            else { Write-Host "extra target not available: $t（Makefile 里没有这个目标的规则，跳过）" }
-          }
+          # 注意：php-win.exe 不是 nmake 的独立目标 —— 它是 SAPI("cli_win32") 的产物，
+          # 只有 configure 时带 --enable-cli-win32 才会随 all 一起编出来（上面已经打开）。
+          # deplister.exe 更不是 php-src 的东西：它是 php-sdk 里的构建工具，官方 zip 里那份来自 SDK，
+          # 本包不编 SDK、也不从官方 zip 里搬二进制，所以不带（少这一个工具，不影响 php/frankenphp 运行）。
+          if (Test-Path (Join-Path $out "php-win.exe")) { Write-Host "php-win.exe: 已随 all 编出" }
+          else { Write-Host "::warning::php-win.exe 没编出来（--enable-cli-win32 没生效？）" }
+
+          # cmd /c 的失败退出码会留在 $LASTEXITCODE，GitHub 的 pwsh 包装结尾是 exit $LASTEXITCODE，
+          # 不归零就会把一步本来成功的构建判成失败（上一次就是栽在这里）
+          $global:LASTEXITCODE = 0
 
       # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
       # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
@@ -1295,8 +1298,9 @@ jobs:
           #    resp\*.txt），整目录拷会把几百 MB 垃圾带进压缩包 —— 这里逐个点名取。
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           # 根目录这几个可执行/库都要带（官方 zip 里都有）：
-          #   php.exe / php8ts.dll / php-win.exe（cli 的窗口版）/ phpdbg.exe / php8phpdbg.dll / deplister.exe
-          foreach ($f in @("php.exe", "php8ts.dll", "php-win.exe", "phpdbg.exe", "php8phpdbg.dll", "deplister.exe")) {
+          #   php.exe / php8ts.dll / php-win.exe（cli 的窗口版）/ phpdbg.exe / php8phpdbg.dll
+          #   （官方 zip 里还有 deplister.exe，那是 php-sdk 的工具，本包不带）
+          foreach ($f in @("php.exe", "php8ts.dll", "php-win.exe", "phpdbg.exe", "php8phpdbg.dll")) {
             $p = Join-Path $env:PHP_BIN $f
             if (Test-Path $p) { Copy-Item $p -Destination $dist -Force }
             elseif ($f -in @("php.exe", "php8ts.dll", "phpdbg.exe", "php8phpdbg.dll")) { throw "Release_TS 里没有 $f，前面 nmake 没生成" }
@@ -1721,7 +1725,7 @@ jobs:
           }
 
           # ---------- 5) 兜底清理：任何构建中间件都不许进包 ----------
-          $allowExe = @("php.exe", "php-win.exe", "phpdbg.exe", "deplister.exe", "frankenphp.exe")
+          $allowExe = @("php.exe", "php-win.exe", "phpdbg.exe", "frankenphp.exe")
           $junk = @(Get-ChildItem $dist -Recurse -File | Where-Object {
             $_.Extension -in @(".pdb", ".exp", ".res", ".def", ".ilk", ".obj", ".iobj", ".ipdb", ".manifest", ".bat") -or
             ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev") -or
