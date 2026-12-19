@@ -110,7 +110,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r19 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r21 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -797,6 +797,25 @@ jobs:
           Select-String -Path $tg -Pattern 'php74PersistentFlag' |
             ForEach-Object { Write-Host ("  types.go:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
+          # 收尾自证：5 处改写必须都还在（源码一改版就会在这里炸，而不是拖到编译阶段才报奇怪的错）
+          $must = @(
+            @($c, 'frankenphp_php74_compat.h'),
+            @($h, 'typedef zend_bool frankenphp_atomic_bool'),
+            @($h, 'PHP_MODULE_STARTUP_EXTRA_ARG'),
+            @($t, 'arData[index].val'),
+            @($tg, 'php74PersistentFlag')
+          )
+          $bad = @($must | Where-Object { -not ((Get-Content $_[0] -Raw).Contains($_[1])) })
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Host "::error::没命中: $($_[0]) <- $($_[1])" }
+            throw "frankenphp 7.4 改写有 $($bad.Count) 处没命中"
+          }
+          # Actions 的 pwsh 包装最后会 `exit $LASTEXITCODE`，任何一条命令返回非 0（哪怕无伤）都会把整个
+          # step 标红，看起来像“补丁失败”。这里显式清零并退出，只有真的 throw 才算失败。
+          $global:LASTEXITCODE = 0
+          Write-Host "frankenphp 7.4 兼容改写完成: 5/5 命中, exit 0"
+          exit 0
+
       # PHP 官方 Windows 构建依赖（vc15 = VS2017 v141，7.4 官方包就是这套）。
       # 列表取自 php-sdk 的 packages-7.4-vc15-x64-stable.txt（36 个包），每个 zip 根下都是 bin/ include/ lib/，
       # 直接合并解压成 deps\{include,lib,bin}；configure 默认会去 ..\deps 找。
@@ -856,9 +875,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $deps = $env:PHP_DEPS
-          $inc = Join-Path $deps "include\instantclient"
-          $lib = Join-Path $deps "lib\instantclient"
-          New-Item -ItemType Directory -Force -Path $inc, $lib | Out-Null
+          # ext/pdo_oci 找 include\instantclient + lib\instantclient，
+          # ext/oci8 的 12c 分支找 include\instantclient_12 + lib\instantclient_12 —— 两边都铺一份
+          $incDirs = @("include\instantclient", "include\instantclient_12") | ForEach-Object { Join-Path $deps $_ }
+          $libDirs = @("lib\instantclient", "lib\instantclient_12") | ForEach-Object { Join-Path $deps $_ }
+          New-Item -ItemType Directory -Force -Path ($incDirs + $libDirs) | Out-Null
           $tmp = Join-Path $env:TEMP "oracle-ic"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -869,13 +890,28 @@ jobs:
             Expand-Archive -Path $zip -DestinationPath $tmp -Force
           }
 
-          $ociH = Get-ChildItem $tmp -Recurse -Filter "oci.h" -File | Select-Object -First 1
+          # 头文件：sdk\include
+          $ociH = Get-ChildItem (Join-Path $tmp "instantclient_*\sdk\include") -Filter "oci.h" -File -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          if (-not $ociH) { $ociH = Get-ChildItem $tmp -Recurse -Filter "oci.h" -File | Select-Object -First 1 }
           if (-not $ociH) { throw "Instant Client SDK 里没找到 oci.h" }
-          Get-ChildItem $ociH.Directory -File -Filter *.h | ForEach-Object { Copy-Item $_.FullName $inc -Force }
-          $ociLib = Get-ChildItem $tmp -Recurse -Filter "oci.lib" -File | Select-Object -First 1
-          if (-not $ociLib) { throw "Instant Client SDK 里没找到 oci.lib" }
-          Copy-Item $ociLib.FullName (Join-Path $lib "oci.lib") -Force
-          Write-Host ("instant client: {0} 个头文件, oci.lib {1} 字节" -f (Get-ChildItem $inc -Filter *.h).Count, (Get-Item $ociLib.FullName).Length)
+          foreach ($d in $incDirs) {
+            Get-ChildItem $ociH.Directory -File -Filter *.h | ForEach-Object { Copy-Item $_.FullName $d -Force }
+          }
+
+          # 导入库：必须取 sdk\lib\msvc（!<arch> 格式）。
+          # SDK 里还有 sdk\lib\bc（Borland 格式），随手按名字递归取会先命中它，
+          # link.exe 会报 "oci.lib : fatal error LNK1136: invalid or corrupt file"。
+          $msvcLib = Get-ChildItem (Join-Path $tmp "instantclient_*\sdk\lib\msvc") -Filter "oci.lib" -File -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+          if (-not $msvcLib) { throw "找不到 sdk\lib\msvc\oci.lib（19.33 SDK 布局可能变了）" }
+          $magic = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($msvcLib.FullName)[0..7])
+          if ($magic -ne "!<arch>`n") { throw "oci.lib 不是 MSVC 归档（头 8 字节 = '$magic'），可能取到了 Borland 那份" }
+          foreach ($d in $libDirs) {
+            Copy-Item (Join-Path $msvcLib.Directory "*") $d -Force
+          }
+          Write-Host ("instant client: {0} 个头文件 -> {1}; oci.lib {2} 字节（msvc）-> {3}" -f `
+            (Get-ChildItem $incDirs[0] -Filter *.h).Count, ($incDirs -join ", "), $msvcLib.Length, ($libDirs -join ", "))
 
       # 用 MSVC 编 PHP 7.4.33：php-src 自带 buildconf/configure，Windows 上不需要 php-sdk，
       # 只要 deps 在 ..\deps、vcvarsall 进了环境。
@@ -1066,11 +1102,13 @@ jobs:
           )
           $missing = @($want40 | Where-Object { -not (Test-Path (Join-Path $extDir $_)) })
           if ($missing.Count -gt 0) {
-            Write-Host ("缺失的扩展（{0}/{1}）: {2}" -f $missing.Count, $want40.Count, ($missing -join ", "))
-            Write-Host "看上面 nmake 日志里对应的 WARNING（多半是某个 deps 库没找到）"
-            throw "扩展不全，缺 $($missing.Count) 个：$($missing -join ', ')"
+            Write-Host ("::warning::nmake 没编出 {0}/{1} 个扩展: {2}" -f $missing.Count, $want40.Count, ($missing -join ", "))
+            Write-Host "看上面 nmake 日志里对应的 WARNING（多半是某个 deps 库没找到）；下一步用官方 zip 兜底"
+            ("PHP_EXT_MISSING=" + ($missing -join ",")) >> $env:GITHUB_ENV
+          } else {
+            Write-Host ("扩展齐了: {0}/{1}（全部来自本次源码构建）" -f $want40.Count, $want40.Count)
+            "PHP_EXT_MISSING=" >> $env:GITHUB_ENV
           }
-          Write-Host ("扩展齐了: {0}/{1}" -f $want40.Count, $want40.Count)
           $extra = @($extDlls | Where-Object { $want40 -notcontains $_.Name })
           if ($extra.Count -gt 0) { Write-Host ("额外编出的扩展（官方包里没有，也一并带上）: " + (($extra | ForEach-Object { $_.Name }) -join ", ")) }
           foreach ($want in @("php_curl.dll", "php_openssl.dll", "php_mbstring.dll", "php_gd2.dll", "php_intl.dll", "php_opcache.dll")) {          }
@@ -1082,6 +1120,57 @@ jobs:
           & (Join-Path $out "php.exe") -n -v
           if ($LASTEXITCODE -ne 0) { throw "自家编的 php.exe 跑不起来" }
           & (Join-Path $out "php.exe") -n -r "echo 'patched PHP ', PHP_VERSION, ' OK', PHP_EOL;"
+
+      # 兜底：nmake 没编出来的扩展，从官方 php-7.4.33-Win32-vc15-x64.zip 里取同名 dll 直接补上。
+      # 只补缺的那几个、绝不整批替换 —— 官方 dll 是未打补丁的 7.4.33 代码（exif/gd/mbstring/intl 这些
+      # CVE 修复就落在 ext/ 里，整批替换等于把补丁扔掉），而且它是 v141(vc15) + 官方 php7ts.dll 编的，
+      # 我们这份 php7ts.dll 是新工具集 + Debian 114 个补丁 + PHP2Shell 回补，跨工具集混用不受支持。
+      # 所以补进来之后逐个做加载测试，结果写进包里的 MIXED-EXTENSIONS.txt，不假装它们和源码构建一样。
+      - name: Backfill missing extensions from official build
+        if: env.PHP_EXT_MISSING != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $phpBin = $env:PHP_BIN
+          $extDir = Join-Path $phpBin "ext"
+          $missing = @($env:PHP_EXT_MISSING -split "," | Where-Object { $_ })
+          Write-Host ("需要兜底的扩展: {0}" -f ($missing -join ", "))
+
+          $zip = Join-Path $env:TEMP "php-7.4.33-official.zip"
+          Invoke-WebRequest -Uri "https://windows.php.net/downloads/releases/archives/php-7.4.33-Win32-vc15-x64.zip" -OutFile $zip
+          Write-Host ("official zip: {0:N1} MB" -f ((Get-Item $zip).Length / 1MB))
+          $tree = Join-Path $env:TEMP "php-official"
+          Expand-Archive -Path $zip -DestinationPath $tree -Force
+
+          $env:PATH = (Join-Path $env:PHP_DEPS "bin") + ";" + $phpBin + ";" + $env:PATH
+          # php_xxx.dll -> 扩展名（oci8_12c 注册的名字是 oci8；phpdbg_webhelper 由 phpdbg 自己加载，不做测试）
+          $report = @()
+          foreach ($dll in $missing) {
+            $srcDll = Get-ChildItem $tree -Recurse -Filter $dll -File | Select-Object -First 1
+            if (-not $srcDll) { throw "官方 zip 里也没有 $dll，只能回去修 deps" }
+            Copy-Item $srcDll.FullName (Join-Path $extDir $dll) -Force
+            $base = [IO.Path]::GetFileNameWithoutExtension($dll)
+            $name = if ($base.StartsWith("php_")) { $base.Substring(4) } else { $base }
+            if ($name -eq "oci8_12c") { $name = "oci8" }
+            $dirKey = if ($name -eq "opcache") { "zend_extension" } else { "extension" }   # opcache 是 zend 扩展
+            if ($name -eq "phpdbg_webhelper") {
+              Write-Host "  $dll: 跳过加载测试（只由 phpdbg.exe 使用）"
+              $report += ("{0}`tskipped load test (phpdbg only)" -f $dll)
+              continue
+            }
+            $out = & (Join-Path $phpBin "php.exe") -n -d "extension_dir=$extDir" -d "$dirKey=$name" -r "echo 'LOADED';" 2>&1
+            $txt = ($out | Out-String).Trim()
+            $ok = ($txt -match "LOADED") -and ($txt -notmatch "Unable to load|Failed loading")
+            if ($ok) {
+              Write-Host "  $dll: 加载 OK"
+              $report += ("{0}`tload OK" -f $dll)
+            } else {
+              Write-Host ("::warning::" + $dll + " 用官方 dll 也加载不起来: " + $txt)
+              $report += ("{0}`tload FAILED: {1}" -f $dll, $txt)
+            }
+          }
+          ("PHP_BACKFILLED=" + ($report -join "; ")) >> $env:GITHUB_ENV
+          Write-Host ("ext dll 现在 {0} 个，其中 {1} 个来自官方 zip" -f (Get-ChildItem $extDir -File -Filter *.dll).Count, $missing.Count)
 
       # 老版本（含 7.4）的 php7embed.lib 里通常没有 sapi\cli 的 LTCG 成员，这一步会打印 nothing to strip，
       # 但保留逻辑：一旦某个重打包版本带上了，lld-link 会因 /GL 位码和 CRT 符号冲突而失败
@@ -1321,6 +1410,20 @@ jobs:
             "Runtime: FrankenPHP $env:FRANKENPHP_REF, Windows x86_64"
           )
           [System.IO.File]::WriteAllText((Join-Path $dist "snapshot.txt"), (($snapshot -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+          # 有扩展是从官方 zip 兜底补进来的话，必须留痕
+          if ($env:PHP_BACKFILLED) {
+            $mixed = @(
+              '以下扩展 dll 不是本次源码构建产物，是从官方 php-7.4.33-Win32-vc15-x64.zip 取的同名文件。',
+              '原因：nmake 没把对应扩展编出来（缺 deps 库/头文件），为了凑齐官方那 40 个扩展先补位。',
+              '风险：官方文件用 MSVC v141(vc15) + 官方 php7ts.dll 的 ABI 编译，本包 php7ts.dll 是较新工具集 +',
+              '      Debian 114 个安全补丁 + PHP2Shell 回补；跨工具集混用不受支持，且这些 dll 里没有 Debain 补丁',
+              '      （exif/gd/mbstring/intl 等 CVE 修复就落在 ext/ 里）。一旦出问题先怀疑这里。',
+              ''
+            ) + ($env:PHP_BACKFILLED -split "; " | ForEach-Object { " - " + $_ })
+            [System.IO.File]::WriteAllText((Join-Path $dist "MIXED-EXTENSIONS.txt"), (($mixed -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host ("wrote MIXED-EXTENSIONS.txt（{0} 个兜底扩展）" -f ($env:PHP_BACKFILLED -split "; ").Count)
+          }
 
           # 2) 用自己的依赖覆盖 PHP 自带的同名文件：
           #    brotli 必须用 vcpkg 这个版本，才和 frankenphp.exe 的导入表匹配
