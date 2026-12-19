@@ -25,7 +25,7 @@
 #     ZEND_HASH_MAP_FOREACH_PTR、packed 数组改存 zval，以及 php_module_startup 的参数个数），
 #     “Patch FrankenPHP sources for PHP 8.1” 一步在 < 8.2 时给源码加四处兼容补丁，>= 8.2 直接跳过。
 #   * PHP 8.0 再差一层（8.1 才有的 TSRMLS_MAIN_CACHE_*、ZEND_STR_AUTOGLOBAL_*、zend_is_graceful_exit、
-#     zend_string_init_existing_interned、zend_stream_open 的 1 参形式、zend_file_handle.primary_script），
+#     zend_string_init_existing_interned、zend_stream_open 的 1 参形式与 zend_file_handle.filename 类型、primary_script），
 #     “Patch FrankenPHP sources for PHP 8.0” 一步在 < 8.1 时生成 frankenphp_php80_compat.h 并打 8 处源码补丁，
 #     >= 8.1 直接跳过。
 
@@ -81,7 +81,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r8 - PHP 8.0/8.1/8.2/8.3 clang fixes: intrin.h (8.3 only) + ZEND_FASTCALL(__vectorcall) + 8.1 source shims (incl. types.c arPacked) + 8.0 compat header"
+          Write-Host "windows.yaml rev r9 - PHP 8.0/8.1/8.2/8.3 clang fixes: intrin.h (8.3 only) + ZEND_FASTCALL(__vectorcall) + 8.1 source shims (incl. types.c arPacked) + 8.0 compat header (filename is const char*)"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -398,7 +398,8 @@ jobs:
       #   4) zend_string_init_existing_interned() 与 3 参的 zend_interned_strings_set_request_storage_handlers
       #      都是 8.1 才有；8.0 的 setter 只收 2 参，worker 线程里改为返回普通字符串（不写 interned 表，
       #      避免长驻进程无限增长）。
-      #   5) zend_stream_open() 在 8.0 是 2 参（filename, handle）；zend_file_handle.primary_script 也是 8.1 才有。
+      #   5) zend_stream_open() 在 8.0 是 2 参（filename, handle），且 zend_file_handle.filename 在 8.0 还是
+#      const char *（8.1 起才改成 zend_string *）；zend_file_handle.primary_script 也是 8.1 才有。
       - name: Patch FrankenPHP sources for PHP 8.0
         shell: pwsh
         run: |
@@ -522,9 +523,10 @@ jobs:
                new = (@('#if PHP_VERSION_ID >= 80100',
                         '  zend_result result = zend_stream_open(file_handle);',
                         '#else',
-                        '  /* 8.0 的 zend_stream_open 还要传文件名 */',
+                        '  /* 8.0 的 zend_stream_open 是 2 参，且 zend_file_handle.filename',
+                  '   * 还是 const char *（8.1 起才改成 zend_string *） */',
                         '  zend_result result =',
-                        '      zend_stream_open(ZSTR_VAL(file_handle->filename), file_handle);',
+                        '      zend_stream_open(file_handle->filename, file_handle);',
                         '#endif') -join $nl) },
             @{ what = 'primary_script';
                old = (@('      file_handle.primary_script = 1;') -join $nl);
