@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r14 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port now carries should_save_hdr definition + prototype) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r15 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -335,6 +335,23 @@ jobs:
             $n = ([regex]::Matches($h, '#include "php_config.h"')).Count
             throw "main/php.h 里没找到预期的 php_config.h 包含块（实际出现 $n 次），0019 补丁内容可能变了"
           }
+
+          # Debian 0024-Use-system-timezone.patch 给 guess_timezone() 加了"按系统时区猜"的块，
+          # 用了 struct tm 的 tm_zone / tm_gmtoff（glibc/BSD 扩展，MSVC 的 struct tm 里没有），
+          # Windows 上直接 C2039，并连带 timelib_timezone_id_from_abbr 报 C2198 参数个数不对。
+          # 用 HAVE_TM_ZONE/HAVE_TM_GMTOFF 把整块包起来：Windows 没这两个宏，自动退回上游的 "UTC"。
+          $dateC = Join-Path $src "ext\date\php_date.c"
+          $dc = [System.IO.File]::ReadAllText($dateC)
+          $tzAnchor = "`t/* Try to guess timezone from system information */"
+          $tzEnd = "`t`treturn tzid;`r`n`t}"
+          if (-not $dc.Contains($tzEnd)) { $tzEnd = "`t`treturn tzid;`n`t}" }
+          if (-not ($dc.Contains($tzAnchor) -and $dc.Contains($tzEnd))) {
+            throw "ext/date/php_date.c 里没找到 Debian 0024 的时区猜测块，补丁内容可能变了"
+          }
+          $dc = $dc.Replace($tzAnchor, "#if defined(HAVE_TM_ZONE) && defined(HAVE_TM_GMTOFF)`r`n" + $tzAnchor)
+          $dc = $dc.Replace($tzEnd, $tzEnd + "`r`n#endif")
+          [System.IO.File]::WriteAllText($dateC, $dc)
+          Write-Host "ext/date/php_date.c: tm_zone/tm_gmtoff 猜测块用 HAVE_TM_ZONE/HAVE_TM_GMTOFF 包起来（Windows 跳过）"
 
           "PHP_PATCH_COUNT=$ok" >> $env:GITHUB_ENV
           "PHP_PATCH_CVE_COUNT=$cve" >> $env:GITHUB_ENV
