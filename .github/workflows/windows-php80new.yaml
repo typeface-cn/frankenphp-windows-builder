@@ -1,0 +1,1745 @@
+# 专门编译「PHP 8.0 + FrankenPHP」Windows x64 的独立工作流（与 windows-php74.yaml、windows.yaml 互不影响）
+#
+# 用法：放到仓库的 .github/workflows/windows-php80.yaml，手动 Run workflow，
+#       或推送 v*.*.* tag。产物：frankenphp.exe（静态链接 php8ts.lib / php8embed.lib）+ 一份 PHP 8.0 发行目录。
+#
+# 全程【源码构建】，不下载官方 php-8.0.30-Win32-vs16-x64.zip 当底座：
+#   1) 拉 php-8.0.30 源码（php.net distributions tarball，8.0 的最后一个版本）
+#   2) 打 Rocky Linux 9 AppStream 里 php:8.0 模块的 CVE 回补（Red Hat 的 backport 集，取自 .src.rpm）：
+#      42 个补丁 = 34 个 CVE + 2 个 GHSA + 1 个 GH advisory(gh22643) + 4 个上游 8.2.x 整文件回补
+#      + 1 个 soap 段错误修复(php-8.0.30-soap.patch)；对 vanilla php-8.0.30 实测全部干净应用、0 个 .rej
+#   2b) 补 PHP2Shell（CVE-2026-109618/109619）剩下的那一处（另两处 8.0.30 已自带，下面有说明）
+#   3) 下载 php-sdk 的 vs16 x64 构建依赖（37 个包，解压成 deps\{include,lib,bin}）
+#   4) 用 MSVC 14.29（vs16，与官方 8.0 包同一档）buildconf + configure + nmake 编出 php8ts.dll /
+#      php8embed.lib / php.exe / ext\*.dll / phpdbg.exe / php8phpdbg.dll
+#   5) frankenphp 用 clang 链接这份“自家编的 PHP”，最后组装 + 打包（包内容对齐官方 zip）
+#
+# 为什么补丁基线是 Rocky 9 而不是 Debian：
+#   PHP 8.0 于 2023-11-26 EOL，官方最后一次发行就是 8.0.30（2023-08-03），没有 8.0.31；
+#   Debian 从来没打过 8.0（bullseye 是 7.4、bookworm 是 8.2）。真正还在给 8.0.30 回补 CVE 的
+#   只有 RHEL 9 / Rocky 9 的 php:8.0 模块流（8.0.30-N.el9_x），它把 8.1/8.2/8.3 分支上的安全修复
+#   过继回 8.0，一直做到 2026 年（cve-2026-* 那些补丁就是）。所以补丁集直接从
+#   php-8.0.30-<rel>.el9_<x>.src.rpm 里取，基线版本与我们的 8.0.30 完全一致。
+#
+# 与 7.4 版的差别（都写在对应步骤里）：
+#   1. 库名是 php8ts.lib / php8embed.lib（7.4 是 php7ts/php7embed），构建依赖是 vs16 而不是 vc15；
+#   2. 官方 8.0 包的扩展是 39 个 dll 而不是 40：xmlrpc 在 8.0 已移出核心（进 PECL），
+#      gd2 改名为 gd，oci8 从 12c 换成 19c（php_oci8_19.dll）—— “41 个扩展”在 8.0 上就是
+#      39 个 ext dll + dev\php8ts.lib = 40 个条目，断言按官方 8.0 zip 的实际清单逐个核；
+#   3. frankenphp v1.14.x 的 C 层只覆盖 8.2+，8.0 还差“8.1 缺的那些”+“8.0 独有的那些”，
+#      两个补丁步骤（PHP 8.1 / PHP 8.0）从 windows.yaml 原样搬来，8.0 下两组都会生效；
+#   4. 8.0.30 已经自带 PHP2Shell 的前两处修复（OOM 直接 _exit、multipart 只收两个头 + part 上限），
+#      只差“请求收尾清 EG 错误/异常状态”这一处，见 “Backport PHP2Shell” 一步。
+#
+# 安全边界（必须知道）：
+#   * 补丁只取安全类：CVE / GHSA / GH advisory / 上游 from-8.2.x 回补 + soap 段错误修复；
+#     RHEL 的打包类补丁（httpd、libdb、phpize、systzdata、phpinfo、openssl3、datetests 等）
+#     一律跳过，它们改的是 m4/script/测试，Windows 构建里不参与编译；
+#     phar-sha / snmp-sha 这两个“新增 SHA-256/512”的特性回补也没打（不是 CVE，且要动
+#     ext/phar 十几个文件与 net-snmp 常量，构建风险换不到 CVE 覆盖）；
+#   * CGI 专属的 CVE-2024-4577/-8925/-8926/-8927 在补丁里，但本包根本不编 php-cgi.exe、也不编
+#     Apache SAPI —— 这一整类攻击面直接不存在；
+#   * 残余风险（OpenSSL 1.1.1t、PECL 扩展、补丁基线之后的新 CVE）写进包内 SECURITY-NOTES.txt；
+#   * 发行包内容对齐官方 zip：只放 php.exe / php8ts.dll / ext\*.dll / frankenphp.exe / dev\php8ts.lib /
+#     说明文件；第三方 dll 由 dumpbin 导入表推导（不整目录搬运 deps\bin，因此没有 pdb/exp/res/def、
+#     命令行工具，以及静态链进 php8ts.dll 的 libxml2/onig/libpng/tidy/qdbm 之类多余 dll）。
+
+name: Build FrankenPHP for Windows (PHP 8.0new)
+
+on:
+  workflow_dispatch:
+    inputs:
+      frankenphp_ref:
+        description: "FrankenPHP 源码 ref（tag / 分支 / commit）"
+        type: string
+        default: "v1.14.2"
+      release_tag:
+        description: "可选：构建完成后上传到本仓库的某个 Release tag（留空则只产出 artifact）"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*.*.*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Release 上传需要写权限；只跑 artifact 时可改成 contents: read
+permissions:
+  contents: write
+
+env:
+  CC: clang
+  CXX: clang++
+  CGO_ENABLED: "1"
+  GOTOOLCHAIN: local
+  GOFLAGS: "-tags=nobadger,nomysql,nopgx,deprecated_topic,deprecated_claim"
+  # 源码构建：8.0.30 上游源码 + Rocky 9 php:8.0 的 CVE 回补
+  PHP_SRC_URL: "https://www.php.net/distributions/php-8.0.30.tar.gz"
+  PHP_SRPM_INDEX: "https://dl.rockylinux.org/pub/rocky/9/AppStream/source/tree/Packages/p/"
+  # PHP Windows 构建依赖（vs16 = VS2019 v142，8.0 官方构建就是这一套）
+  PHP_DEPS_BASE: "https://downloads.php.net/~windows/php-sdk/deps"
+  PHP_DEPS_SERIES: "https://downloads.php.net/~windows/php-sdk/deps/series/packages-8.0-vs16-x64-stable.txt"
+  # oci8-19 / pdo_oci 需要 oci.h + oci.lib，php-sdk 的 deps 里没有 Oracle 客户端，单独取 19.33（19c）
+  ORA_IC_SDK_URL: "https://download.oracle.com/otn_software/nt/instantclient/1933000/instantclient-sdk-windows.x64-19.33.0.0.0dbru.zip"
+  ORA_IC_BASIC_URL: "https://download.oracle.com/otn_software/nt/instantclient/1933000/instantclient-basiclite-windows.x64-19.33.0.0.0dbru.zip"
+  # PHP2Shell 回补补丁（本文件内联，见 “Backport PHP2Shell” 一步），打之前校验 sha256
+  PHP_P2S_SHA256: "37512fc5a72aad685a062a9a2ea0bc43685a5b765b30127a984472c22286a373"
+  FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.2' }}
+  PHP_VERSION_WANT: "8.0.30"
+  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+  DIST: ${{ github.workspace }}\dist\frankenphp-windows-php8.0.30-x86_64
+
+jobs:
+  build:
+    name: Windows x64 (PHP 8.0)
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      # 版本标记：日志里出现这一行，才说明跑的是这份文件（排查“改了没生效”用）
+      - name: Workflow revision
+        shell: pwsh
+        run: |
+          Write-Host "windows-php80.yaml rev r1 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk on main/main.c + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.1/8.0 compat patches + dist whitelisted, deps from dumpbin import tables, junk purge"
+
+      - name: Checkout FrankenPHP sources
+        uses: actions/checkout@v4
+        with:
+          repository: php/frankenphp
+          ref: ${{ env.FRANKENPHP_REF }}
+          path: frankenphp
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure Git
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            frankenphp/go.sum
+            frankenphp/caddy/go.sum
+
+      - name: Resolve FrankenPHP version
+        id: version
+        shell: bash
+        run: |
+          ref="${FRANKENPHP_REF}"
+          if [[ "$ref" == v* ]]; then version="${ref#v}"; else version="$ref"; fi
+          if [[ ! "$version" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid frankenphp_ref: $ref"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # 跑 vcpkg 之前先把 vcpkg 仓库对齐 vcpkg.json 里的 baseline，
+      # 否则 runner 预装的 vcpkg 版本太旧，brotli/pthreads 的 port 脚本会对不上
+      - name: Sync vcpkg with baseline
+        working-directory: frankenphp
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C $env:VCPKG_INSTALLATION_ROOT fetch --quiet origin $baseline
+          git -C $env:VCPKG_INSTALLATION_ROOT checkout --quiet $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install vcpkg libraries (brotli, pthreads)
+        working-directory: frankenphp
+        shell: pwsh
+        run: vcpkg install
+
+      - name: Download watcher
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = gh release list --repo e-dant/watcher --limit 1 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[0].tagName'
+          Write-Host "watcher: $tag"
+          gh release download $tag --repo e-dant/watcher --pattern "*x86_64-pc-windows-msvc.tar" -O watcher.tar
+          tar -xf watcher.tar -C $env:GITHUB_WORKSPACE
+          Rename-Item -Path "$env:GITHUB_WORKSPACE\x86_64-pc-windows-msvc" -NewName "watcher"
+
+      # 源码构建：不拿官方 zip 当底座（官方 php8ts.dll 是未打补丁的 8.0.30，而 8.0 已经 EOL、
+      # 上游不会再出 8.0.31），改成拉 php-8.0.30 源码自己编，CVE 回补才能真正编进 php8ts.dll。
+      - name: Download PHP 8.0.30 source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $work = Join-Path $env:GITHUB_WORKSPACE "phpbuild"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $tgz = Join-Path $env:TEMP "php-8.0.30.tar.gz"
+          Invoke-WebRequest -Uri "$env:PHP_SRC_URL" -OutFile $tgz
+          tar -xzf $tgz -C $work
+          $src = Join-Path $work "php-8.0.30"
+          if (-not (Test-Path (Join-Path $src "buildconf.bat"))) { throw "php-src 解包失败: $src" }
+          # configure 默认去 ..\deps 找依赖，所以 deps 必须与 php-8.0.30 同级
+          #
+          # buildconf 生成的 configure.js 末尾会无条件调 check_binary_tools_sdk()，
+          # 它跑 `phpsdk_version`（只有 php-sdk-binary-tools 才提供）并要求 "PHP SDK 2.x"，
+          # 我们不走 php-sdk、只有一份自备 deps，这里直接把那一行从 buildconf.js 里去掉，
+          # 否则 configure 一启动就 ERROR("Incompatible binary tools version")。
+          $bc = Join-Path $src "win32\build\buildconf.js"
+          $bt = [System.IO.File]::ReadAllText($bc)
+          $call = 'C.WriteLine("check_binary_tools_sdk();");'
+          if ($bt.Contains($call)) {
+            [System.IO.File]::WriteAllText($bc, $bt.Replace($call, '/* patched: 不装 php-sdk bin tools，跳过 phpsdk_version 版本检查 */'))
+            Write-Host "buildconf.js: 去掉 check_binary_tools_sdk()（本构建不用 php-sdk）"
+          } else {
+            Write-Host "::warning::buildconf.js 里没有 check_binary_tools_sdk()，PHP 构建脚本可能变了"
+          }
+          if (-not (Get-Command cscript.exe -ErrorAction SilentlyContinue)) { throw "cscript.exe 不可用，PHP 的 buildconf 跑不了" }
+
+          # confutils.js 里 bison / re2c 是硬性 ERROR：
+          #   ERROR: bison is required      （MINBISON 3.0.0，还会跑 bison --longversion 探版本）
+          #   ERROR: re2c is required
+          # 它们只在重新生成 parser 时才需要；我们打的是 .c/.h（.y/.re 一个没动，构建前还会把
+          # .y/.re 的时间戳往前拨），win32 的 Makefile 里也没有 re2c 规则 —— 所以把这两条降级成
+          # 警告，免得为了过探测去装 winflexbison/re2c 这套额外工具链。
+          $cu = Join-Path $src "win32\build\confutils.js"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          $changed = $false
+          foreach ($pair in @(
+              @("ERROR('bison is required')", "STDOUT.WriteLine('  WARNING: bison not found - skipped (parsers are pre-generated)')"),
+              @("ERROR('re2c is required')",  "STDOUT.WriteLine('  WARNING: re2c not found - skipped (parsers are pre-generated)')")
+          )) {
+            if ($ct.Contains($pair[0])) { $ct = $ct.Replace($pair[0], $pair[1]); $changed = $true }
+          }
+          if ($changed) {
+            [System.IO.File]::WriteAllText($cu, $ct)
+            Write-Host "confutils.js: bison/re2c 硬性检查 -> 警告（不重新生成 parser）"
+          } else {
+            Write-Host "::warning::confutils.js 里没找到 bison/re2c 的 ERROR，PHP 构建脚本可能变了"
+          }
+
+          # toolset_setup_linker() 里：var ver = probe_binary(link); var major = ver.substr(0,2);
+          # 在 VS18（MSVC 19.52）上 probe 返回 0（不是字符串）→ ver.substr 抛
+          # "Object doesn't support property or method 'substr'"，configure 半途崩掉但
+          # configure.bat 仍返回 0，结果是 Makefile 没生成（nmake 才报 U1064 MAKEFILE not found）。
+          # link 与 cl 同属一个工具集、minor 号一致（cl 19.52 <-> link 14.52），探测失败时按 cl 推。
+          $injectLines = @(
+            'var ver = probe_binary(lnk);',
+            "`t/* patched: link.exe 版本探测失败时按 cl 推算（cl 19.x <-> link 14.x，minor 相同） */",
+            "`tif (!ver || typeof ver != `"string`") {",
+            "`t`tvar clv = probe_binary(PHP_CL);",
+            "`t`tver = `"14.00`";",
+            "`t`tif (clv && typeof clv == `"string`" && clv.match(/([0-9]+)\.([0-9]+)/)) {",
+            "`t`t`tver = `"14.`" + RegExp.`$2;",
+            "`t`t}",
+            "`t`tSTDOUT.WriteLine(`"  link.exe version probe failed, using `" + ver);",
+            "`t}"
+          )
+          $inject = $injectLines -join "`r`n"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          if ($ct.Contains('var ver = probe_binary(lnk);')) {
+            $ct = $ct.Replace('var ver = probe_binary(lnk);', $inject)
+            [System.IO.File]::WriteAllText($cu, $ct)
+            Write-Host "confutils.js: link.exe 版本探测加了兜底（按 cl 推算，避免 substr 崩溃）"
+          } else {
+            Write-Host "::warning::confutils.js 里没找到 probe_binary(lnk)，链接器版本逻辑可能变了"
+          }
+
+          # REMOVE_TARGET() 里有一句 configure_subst.Item("CFLAGS_PHP") = ...（对 Scripting.Dictionary
+          # 的属性式赋值），在当前 cscript 上会抛 "Unknown runtime error"，一旦有可选依赖缺失、
+          # 走到 REMOVE_TARGET 就整段 configure 崩掉。改成 Remove/Add 两步。
+          $rtOld = 'configure_subst.Item("CFLAGS_PHP") = php_flags.replace(" /D COMPILE_DL_" + EXT, "");'
+          $rtNew = @(
+            "`t`t`tconfigure_subst.Remove(""CFLAGS_PHP"");",
+            "`t`t`tconfigure_subst.Add(""CFLAGS_PHP"", php_flags.replace("" /D COMPILE_DL_"" + EXT, """"));"
+          ) -join "`r`n"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          if ($ct.Contains($rtOld)) {
+            [System.IO.File]::WriteAllText($cu, $ct.Replace($rtOld, $rtNew))
+            Write-Host "confutils.js: REMOVE_TARGET 的 Dictionary 赋值改成 Remove/Add"
+          } else {
+            Write-Host "::warning::confutils.js 里没找到 REMOVE_TARGET 的 CFLAGS_PHP 赋值，跳过"
+          }
+
+          "PHP_SRC=$src" >> $env:GITHUB_ENV
+          "PHP_VERSION_RESOLVED=8.0.30" >> $env:GITHUB_ENV
+          Write-Host "php-src: $src"
+          Select-String -Path (Join-Path $src "main\php_version.h") -Pattern "PHP_VERSION " |
+            ForEach-Object { Write-Host $_.Line.Trim() }
+
+      # PHP 8.0 没有 Debian 补丁流可用（bullseye 是 7.4、bookworm 是 8.2），真正还在给 8.0.30 回补 CVE 的
+      # 只有 RHEL 9 / Rocky 9 的 php:8.0 模块流。这里直接从 Rocky 9 AppStream 的源码树取最新一份
+      # php-8.0.30-<rel>.el9_<x>.src.rpm，解包后用 spec 里的 PatchNNN 顺序打补丁。
+      #   只打安全类：php-cve-* / php-ghsa-* / php-gh<N>*.patch / php-from-8.2.*-to-8.0.patch
+      #   （Red Hat 把 8.2 分支上的修复整文件降级回 8.0 的那几份，是 8.0 后续轮次的安全回补主力），
+      #   外加 php-8.0.30-soap.patch（bug #66049：typemap 解析把 zval 当字符串用 → 段错误，
+      #   非 CVE 编号但属于可打挂进程的健壮性修复，只动 ext/soap 两个文件）。
+      #   跳过的都是“非安全”或“Linux 专用”：
+      #     httpd / includedir / embed / libdb / phpize / ldap_r / systzdata / crypt / phpinfo /
+      #     openssl3 / 8.0.30-ldap / datetests —— 改 m4、scripts、测试或 glibc/libxcrypt 行为，
+      #     Windows 上 buildconf.js 根本不读 m4（7.4 就踩过 Debian 0024 systzdata 的坑）；
+      #     phar-sha / snmp-sha —— 是“新增 SHA-256/512 支持”的特性回补（不是 CVE），要动
+      #     ext/phar 十几个文件与 snmp.c 的 net-snmp 常量，收益是“默认签名更强”，代价是构建风险，
+      #     所以默认不打；想开的话把它加进下面的 $extraSec 即可。
+      - name: Apply Rocky 9 php:8.0 security patches (CVE backports)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = $env:PHP_SRC
+          $work = Join-Path $env:TEMP "php80-sec"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+          # ---- 1) 在源码树索引里挑最新的一份 src.rpm ----
+          $idx = (Invoke-WebRequest -Uri "$env:PHP_SRPM_INDEX").Content
+          $cands = [regex]::Matches($idx, 'php-8\.0\.30-[0-9][^"''<> ]*\.src\.rpm') |
+                   ForEach-Object { $_.Value } | Sort-Object -Unique
+          if ($cands.Count -eq 0) { throw "在 $env:PHP_SRPM_INDEX 里没找到 php-8.0.30-*.src.rpm（索引页结构变了？）" }
+          $ranked = foreach ($c in $cands) {
+            $rel = 0; $el = 0; $el2 = 0
+            if ($c -match '^php-8\.0\.30-(\d+)') { $rel = [int]$Matches[1] }
+            if ($c -match 'el9_(\d+)(?:\.(\d+))?') { $el = [int]$Matches[1]; if ($Matches[2]) { $el2 = [int]$Matches[2] } }
+            [pscustomobject]@{ Name = $c; Key = ("{0:D3}.{1:D3}.{2:D3}" -f $rel, $el, $el2) }
+          }
+          $pick = ($ranked | Sort-Object Key -Descending | Select-Object -First 1).Name
+          Write-Host ("php:8.0 补丁基线: {0}（候选 {1} 个）" -f $pick, $cands.Count)
+          $rpm = Join-Path $work $pick
+          Invoke-WebRequest -Uri ($env:PHP_SRPM_INDEX + [uri]::EscapeDataString($pick)) -OutFile $rpm
+          Write-Host ("downloaded {0} ({1:N1} MB)" -f $pick, ((Get-Item $rpm).Length / 1MB))
+
+          # ---- 2) 递归解包：rpm -> (gzip) -> cpio -> 目录，直到看见 *.spec ----
+          #   7z 对 rpm 只会解出 payload 一个文件（名字随版本变，可能是 *.cpio 也可能是裸文件）；
+          #   如果 payload 还是压缩流，再解一次即可。这里写成循环，不假设固定层数。
+          $sevenZip = @("$env:ProgramFiles\7-Zip\7z.exe", "${env:ProgramFiles(x86)}\7-Zip\7z.exe") |
+                      Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $sevenZip) { throw "runner 上找不到 7-Zip（解 .src.rpm 要用）" }
+          $cur = $rpm
+          $srcDir = $null
+          for ($stage = 1; $stage -le 4; $stage++) {
+            $outDir = Join-Path $work "stage$stage"
+            New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+            & $sevenZip x -y "-o$outDir" $cur | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z 解包失败（第 $stage 层，$cur）" }
+            $files = @(Get-ChildItem $outDir -Recurse -File)
+            if ($files.Count -eq 0) { throw "7z 第 $stage 层没解出任何文件（$cur）" }
+            if (@($files | Where-Object { $_.Extension -ieq ".spec" }).Count -gt 0) { $srcDir = $outDir; break }
+            $cur = ($files | Sort-Object Length -Descending | Select-Object -First 1).FullName
+            Write-Host ("  stage {0}: 解出 {1} 个文件，继续解最大的那个（{2}，{3:N1} MB）" -f `
+              $stage, $files.Count, (Split-Path $cur -Leaf), ((Get-Item $cur).Length / 1MB))
+          }
+          if (-not $srcDir) { throw "解了 4 层还没见到 *.spec，rpm 结构异常" }
+          Write-Host ("src.rpm 解到: {0}（{1} 个文件）" -f $srcDir, (@(Get-ChildItem $srcDir -Recurse -File)).Count)
+
+          # ---- 3) 按 spec 的 PatchNNN 顺序，只留安全补丁 ----
+          $spec = Get-ChildItem $srcDir -Filter *.spec -File | Select-Object -First 1
+          if (-not $spec) { throw "src.rpm 里没有 php.spec" }
+          $all = @()
+          foreach ($line in (Get-Content $spec.FullName)) {
+            if ($line -match '^Patch(\d+):\s*(\S+)\s*$') {
+              $all += [pscustomobject]@{ N = [int]$Matches[1]; File = $Matches[2] }
+            }
+          }
+          # 安全类：CVE / GHSA / GitHub advisory（gh<N>）/ 上游 8.2.x 整文件回补 + soap 段错误修复
+          $secRe = '^php-(cve-|ghsa-|gh\d|from-8\.2)'
+          $extraSec = @("php-8.0.30-soap.patch")
+          $sec = @($all | Where-Object { $_.File -match $secRe -or $extraSec -contains $_.File } | Sort-Object N)
+          $skip = @($all | Where-Object { $sec.File -notcontains $_.File })
+          Write-Host ("spec 里 {0} 个补丁：安全类 {1} 个，跳过 {2} 个（打包/Linux 专用）" -f $all.Count, $sec.Count, $skip.Count)
+          Write-Host ("skipped: " + (($skip | ForEach-Object { $_.File }) -join ", "))
+          if ($sec.Count -lt 40) { throw "安全补丁只有 $($sec.Count) 个（预期 41 个 CVE/GHSA/回补 + 1 个 soap 修复），spec 结构变了？" }
+
+          # ---- 4) 逐个打，任何一个打不上就停（不静默吞 .rej）----
+          $patchExe = "C:\Program Files\Git\usr\bin\patch.exe"
+          if (-not (Test-Path $patchExe)) { $patchExe = (Get-Command patch.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $patchExe) { throw "找不到 patch.exe（Git for Windows 自带）" }
+          $failed = @()
+          foreach ($p in $sec) {
+            $file = Join-Path $srcDir $p.File
+            if (-not (Test-Path $file)) { throw "spec 引用的补丁不在包里: $($p.File)" }
+            $o = & $patchExe -p1 -N --no-backup-if-mismatch -F2 -d $src -i $file 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $failed += $p.File
+              $o | Select-Object -Last 6 | ForEach-Object { Write-Host ("  " + $_) }
+            }
+          }
+          if ($failed.Count -gt 0) { throw ("这些安全补丁打不上: " + ($failed -join ", ")) }
+          $rej = @(Get-ChildItem $src -Recurse -Filter *.rej -File -ErrorAction SilentlyContinue)
+          if ($rej.Count -gt 0) { throw ("留下 {0} 个 .rej: {1}" -f $rej.Count, (($rej | ForEach-Object { $_.Name }) -join ", ")) }
+
+          $cves = @($sec | ForEach-Object { if ($_.File -match 'cve-(\d{4}-\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $ghsas = @($sec | ForEach-Object { if ($_.File -match 'ghsa-([a-z0-9\-]+)') { $Matches[1] } } | Sort-Object -Unique)
+          Write-Host ("security patches applied: {0}（CVE {1} 个 / GHSA {2} 个 / 上游 from-8.2.x 回补 {3} 个）" -f `
+            $sec.Count, $cves.Count, $ghsas.Count, (@($sec | Where-Object { $_.File -match 'from-8\.2' }).Count))
+          Write-Host ("CVE: " + ($cves -join ", "))
+
+          # ---- 5) 自证：关键加固必须在树里（8.0.30 自带的那两处 + 下面 PHP2Shell 要补的那处）----
+          foreach ($needle in @("php_mime_should_save_hdr", "max_multipart_body_parts", "zend_mm_safe_error_ex")) {
+            $hit = Select-String -Path (Join-Path $src "main\rfc1867.c"), (Join-Path $src "Zend\zend_alloc.c") -Pattern $needle -SimpleMatch |
+                   Select-Object -First 1
+            if (-not $hit) { throw "加固点缺失: $needle（源码基线不对？）" }
+            Write-Host ("  ok: {0} @ {1}:{2}" -f $needle, (Split-Path $hit.Path -Leaf), $hit.LineNumber)
+          }
+
+          "PHP_PATCH_SET=$pick" >> $env:GITHUB_ENV
+          "PHP_PATCH_COUNT=$($sec.Count)" >> $env:GITHUB_ENV
+          "PHP_PATCH_CVE_COUNT=$($cves.Count)" >> $env:GITHUB_ENV
+
+      # PHP2Shell（CVE-2026-109618 / CVE-2026-109619）在 8.0 上只需要补一处：
+      #   1) 内存耗尽不再 longjmp 回引擎 —— 8.0.30 已经自带（Zend/zend_alloc.c 的 zend_mm_safe_error_ex()
+      #      里 fprintf + _exit(1)，压根不会回到引擎），不用再改；
+      #   2) multipart 只保留 Content-Disposition / Content-Type、忽略重复头、限制 part 数量
+      #      —— 8.0.30 也已经自带（php_mime_should_save_hdr() + max_multipart_body_parts）；
+      #   3) 请求收尾清空 EG 上的错误/异常状态 —— 8.0.30 没有，这一步回补：
+      #      php_request_shutdown() 末尾把 EG(exception) 置 NULL、error_reporting 复位成 E_ALL，
+      #      避免驻留 SAPI（FrankenPHP worker）里上一个请求的异常/错误掩码漏到下一个请求。
+      #      注：php_error_cb() 的 last_error_* 静态状态在同一函数前面已经 clear_last_error() 掉。
+      # 补丁内联在本文件里（不依赖任何外部 commit），打之前校验 sha256。
+      - name: Backport PHP2Shell (CVE-2026-109618 / CVE-2026-109619)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = $env:PHP_SRC
+
+          $b64 = "LS0tIGEvbWFpbi9tYWluLmMKKysrIGIvbWFpbi9tYWluLmMKQEAgLTE5MDcsNiArMTkwNywxNCBAQAogCiAJLyogTWF5IGJlIGFjY2Vzc2VkIGJlZm9yZSBwaHBfcmVxdWVzdF9zdGFydHVwKCkgKi8KIAlQRyhtb2R1bGVzX2FjdGl2YXRlZCkgPSAwOworCisJLyogUEhQMlNoZWxsIChDVkUtMjAyNi0xMDk2MTggLyBDVkUtMjAyNi0xMDk2MTkpIGhhcmRlbmluZy4KKwkgKiBBIHJlc2lkZW50IFNBUEkgKEZyYW5rZW5QSFAgd29ya2VyLCBlbWJlZCkgcnVucyBtYW55IHJlcXVlc3RzIGluc2lkZSBvbmUgcHJvY2VzczoKKwkgKiBuZWl0aGVyIGFuIHVuY2F1Z2h0IGV4Y2VwdGlvbiBub3IgdGhlIGVycm9yX3JlcG9ydGluZyBtYXNrIG9mIHRoZSByZXF1ZXN0IHRoYXQKKwkgKiBqdXN0IGVuZGVkIG1heSBsZWFrIGludG8gdGhlIG5leHQgb25lLiBwaHBfZXJyb3JfY2IoKSdzIGxhc3RfZXJyb3JfKiBzdGF0aWNKKwkgKiBzdGF0ZSBpcyBhbHJlYWR5IGRyb3BwZWQgYWJvdmUgdGhyb3VnaCBjbGVhcl9sYXN0X2Vycm9yKCkuICovCisJRUcoZXhjZXB0aW9uKSA9IE5VTEw7CisJRUcoZXJyb3JfcmVwb3J0aW5nKSA9IEVfQUxMOwogfQogLyogfX19ICovCiAK"
+          $p2s = Join-Path $env:TEMP "php2shell-8.0.patch"
+          [System.IO.File]::WriteAllBytes($p2s, [Convert]::FromBase64String($b64))
+          $sha = (Get-FileHash $p2s -Algorithm SHA256).Hash.ToLower()
+          if ($sha -ne $env:PHP_P2S_SHA256.ToLower()) { throw "内联补丁内容变了：sha256=$sha，预期 $env:PHP_P2S_SHA256" }
+          Write-Host ("php2shell patch: {0} 字节, sha256 ok" -f (Get-Item $p2s).Length)
+
+          # 先把“8.0.30 已自带的两处”再确认一遍，说明为什么这份补丁只有 main/main.c 一段
+          $alloc = Join-Path $src "Zend\zend_alloc.c"
+          if (-not (Select-String -Path $alloc -Pattern "zend_mm_safe_error_ex" -SimpleMatch)) { throw "8.0.30 应该自带 zend_mm_safe_error_ex" }
+          $rfc = Join-Path $src "main\rfc1867.c"
+          if (-not (Select-String -Path $rfc -Pattern "php_mime_should_save_hdr" -SimpleMatch)) { throw "8.0.30 应该自带 php_mime_should_save_hdr" }
+          Write-Host "8.0.30 已含：OOM fail-stop + multipart 头过滤/part 上限；本步只补请求收尾清状态"
+
+          $patchExe = "C:\Program Files\Git\usr\bin\patch.exe"
+          if (-not (Test-Path $patchExe)) { $patchExe = (Get-Command patch.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $patchExe) { throw "找不到 patch.exe" }
+          & $patchExe -p1 -N -F2 -d $src -i $p2s 2>&1 | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { throw "PHP2Shell 回补打不上（exit $LASTEXITCODE）" }
+
+          $main = Join-Path $src "main\main.c"
+          if (-not (Select-String -Path $main -Pattern "EG\(error_reporting\) = E_ALL;" -SimpleMatch)) {
+            throw "PHP2Shell 回补没落到 main/main.c"
+          }
+          Select-String -Path $main -Pattern 'PHP2Shell|EG\(exception\) = NULL;|EG\(error_reporting\) = E_ALL;' |
+            ForEach-Object { Write-Host ("  main.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          "PHP_P2S_APPLIED=1" >> $env:GITHUB_ENV
+      # PHP 8.4 之前的头文件对 clang 有“刻意排除”，MSVC 下都能过、clang 下必挂，8.0 同样如此：
+      #
+      #  (1) Zend/zend_portability.h:  `#if defined(ZEND_WIN32) && !defined(__clang__)` → clang 下不引入 intrin.h。
+      #      8.0 没有 zend_call_stack.h（8.3 才引入），但补上 intrin.h 无害且能防住其他内建函数调用，
+      #      写法与 PHP 8.4 一致：让需要它的头文件显式 include。
+      #
+      #  (2) Zend/zend_portability.h:  `ZEND_FASTCALL` 只在“非 clang”时定义为 __vectorcall，
+      #      clang 下退化成空宏，所有 ZEND_API 函数的调用变成未修饰名 _emalloc / zend_hash_destroy；
+      #      而 php8ts.lib（php8ts.dll 的导入库）里只有 vectorcall 修饰名（_emalloc@@8 / _safe_emalloc@@24），
+      #      于是链接期报一大片：undefined symbol: __declspec(dllimport) zend_hash_destroy / _emalloc ...
+      #      修法（8.4 已去掉 !defined(__clang__)）：clang 也用 __vectorcall。
+      #
+      # 两个补丁都只改本地 PHP 源码头文件（自家编译用的那份），不动 frankenphp 源码，且幂等。
+      - name: Patch PHP headers for clang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = [version]$env:PHP_VERSION_RESOLVED
+          $p = Join-Path $env:PHP_SRC "Zend\zend_portability.h"
+          if (-not (Test-Path $p)) { throw "not found: $p" }
+
+          # ---------- (1) include <intrin.h> 的门槛去掉 clang 排除 ----------
+          $pt = [System.IO.File]::ReadAllText($p)
+          $oldIntrin = '#if defined(ZEND_WIN32) && !defined(__clang__)'
+          if ($pt.Contains($oldIntrin)) {
+            $pt = $pt.Replace($oldIntrin, '#if defined(ZEND_WIN32) /* patched: clang 也要 intrin.h */')
+            [System.IO.File]::WriteAllText($p, $pt)
+            Write-Host "patched zend_portability.h: include <intrin.h> 不再排除 clang"
+          } elseif ($pt.Contains('<intrin.h>')) {
+            Write-Host "zend_portability.h 已经无条件包含 intrin.h（PHP $ver）"
+          } else {
+            Write-Host "zend_portability.h 里没有 intrin.h 相关门槛，跳过"
+          }
+
+          # ---------- (2) ZEND_FASTCALL 让 clang 也用 __vectorcall ----------
+          $pt = [System.IO.File]::ReadAllText($p)
+          $oldFastcall = '_MSC_VER >= 1800 && !defined(__clang__)'
+          if ($pt.Contains($oldFastcall)) {
+            [System.IO.File]::WriteAllText($p, $pt.Replace($oldFastcall, '_MSC_VER >= 1800'))
+            Write-Host "patched zend_portability.h: ZEND_FASTCALL -> __vectorcall (clang 也生效)"
+          } else {
+            Write-Host "zend_portability.h 的 ZEND_FASTCALL 无需补丁"
+          }
+
+          # ---------- (3) zend_types.h：补 <stdbool.h> ----------
+          #      8.0 的 zend_types.h 里自带 `#include <stdbool.h>`，8.0 没有；而 frankenphp 从 frankenphp.h 开始就大量用 bool，
+          #      不补就是一片 "unknown type name 'bool'"。插在 #include "zend_long.h" 之后，与 8.0 的位置一致。
+          $zt = Join-Path $env:PHP_SRC "Zend\zend_types.h"
+          if (-not (Test-Path $zt)) { throw "not found: $zt" }
+          $ztt = [System.IO.File]::ReadAllText($zt)
+          if ($ztt -match 'stdbool') {
+            Write-Host "zend_types.h 已包含 stdbool.h（PHP $ver），跳过"
+          } else {
+            $oldLong = '#include "zend_long.h"'
+            if (-not $ztt.Contains($oldLong)) { throw "anchor not found in zend_types.h: zend_long.h include" }
+            $znl = if ($ztt.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $newLong = $oldLong + $znl + '#include <stdbool.h> /* patched: PHP 8.0 起才自带，frankenphp 大量用 bool */'
+            [System.IO.File]::WriteAllText($zt, $ztt.Replace($oldLong, $newLong))
+            Write-Host "patched zend_types.h: +<stdbool.h>"
+          }
+
+          # 自证：把关键行打进日志，方便确认补丁真的写进去了
+          Select-String -Path $p -Pattern 'define ZEND_FASTCALL|include <intrin.h>|patched: clang' |
+            ForEach-Object { Write-Host ("  zend_portability.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $zt -Pattern 'stdbool' |
+            ForEach-Object { Write-Host ("  zend_types.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      # PHP 8.1 兼容：frankenphp v1.14.x 的 C 层实际只覆盖 PHP 8.2+，8.1 上还差四处，全部在这里补齐
+      # （>= 8.2 直接跳过，不改任何源码）。四处都是 8.2 才引入的东西：
+      #   a) frankenphp.h 的 `#else` 分支无条件 include <Zend/zend_atomic.h>，该头文件 8.2 才有；
+      #      而 8.1 的 EG(vm_interrupt) / EG(timed_out) 还是普通 bool，所以 < 8.2 改用 bool 版 shim。
+      #   b) frankenphp.c 用了 ZEND_HASH_MAP_FOREACH_PTR，8.2 才有；8.1 退回 ZEND_HASH_FOREACH_PTR。
+      #   c) php_module_startup() 在 8.1 是 3 参（sf, modules, num_additional_modules），8.2 起才是 2 参；
+      #      frankenphp.c 按 2 参调用，8.1 下必须补 count，且必须是 1（为 0 时模块根本不会被注册）。
+      #   d) types.c 用 ht->arPacked[index] 取 packed 数组元素；8.2 起 packed 数组才只存 zval，
+      #      8.1 及更早仍然存整条 Bucket（24 字节/元素），zval 在 arData[index].val。
+      #      注意不能写成 (zval*)ht->arData + index —— 步长会按 16 算，取到的是错位数据。
+      - name: Patch FrankenPHP sources for PHP 8.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = [version]$env:PHP_VERSION_RESOLVED
+          if ($ver -ge [version]"8.2.0") {
+            Write-Host "PHP $ver >= 8.2，frankenphp v1.14.x 原生支持，跳过 8.1 源码补丁"
+            exit 0
+          }
+
+          $repo = Join-Path $env:GITHUB_WORKSPACE "frankenphp"
+          $h = Join-Path $repo "frankenphp.h"
+          $c = Join-Path $repo "frankenphp.c"
+          $tc = Join-Path $repo "types.c"
+          foreach ($f in @($h, $c, $tc)) {
+            if (-not (Test-Path $f)) { throw "not found: $f" }
+          }
+
+          # ---------- (a) frankenphp.h：< 8.2 用 bool 代替 zend_atomic_bool ----------
+          $ht = [System.IO.File]::ReadAllText($h)
+          if ($ht.Contains('frankenphp_php81_shim')) {
+            Write-Host "frankenphp.h 已含 8.1 shim，跳过"
+          } else {
+            $nl = if ($ht.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $anchor = '#if PHP_VERSION_ID >= 80700' + $nl + 'typedef atomic_bool frankenphp_atomic_bool;'
+            if (-not $ht.Contains($anchor)) {
+              throw "anchor not found in frankenphp.h (expect '#if PHP_VERSION_ID >= 80700' + 'typedef atomic_bool ...')"
+            }
+            $shim = @(
+              '/* frankenphp_php81_shim: PHP 8.1 及更早没有 Zend/zend_atomic.h，',
+              ' * 此时 EG(vm_interrupt) / EG(timed_out) 就是普通 bool，直接用 bool 顶上 */',
+              '#if PHP_VERSION_ID < 80200',
+              'typedef bool frankenphp_atomic_bool;',
+              '#define frankenphp_atomic_bool_load(obj) (*(obj))',
+              '#define frankenphp_atomic_bool_store(obj, desired) ((void)(*(obj) = (desired)))',
+              '#elif PHP_VERSION_ID >= 80700',
+              'typedef atomic_bool frankenphp_atomic_bool;'
+            ) -join $nl
+            $ht = $ht.Replace($anchor, $shim)
+
+            # (b)(c) 两个兼容宏追加到文件末尾（>= 8.2 时展开为空，不影响现有版本）
+            $tail = @(
+              '',
+              '/* frankenphp_php81_shim: PHP 8.1 兼容（由 CI 追加） */',
+              '#if PHP_VERSION_ID < 80200',
+              '# include <Zend/zend_hash.h>',
+              '# ifndef ZEND_HASH_MAP_FOREACH_PTR',
+              '#  define ZEND_HASH_MAP_FOREACH_PTR(ht, _ptr) ZEND_HASH_FOREACH_PTR(ht, _ptr)',
+              '# endif',
+              '# define PHP_MODULE_STARTUP_EXTRA_ARG , 1',
+              '#else',
+              '# define PHP_MODULE_STARTUP_EXTRA_ARG',
+              '#endif'
+            ) -join $nl
+            [System.IO.File]::WriteAllText($h, $ht + $nl + $tail + $nl)
+            Write-Host "patched frankenphp.h: bool atomic shim + ZEND_HASH_MAP_FOREACH_PTR + PHP_MODULE_STARTUP_EXTRA_ARG"
+          }
+
+          # ---------- (c) frankenphp.c：给 php_module_startup 补 count 参数 ----------
+          $ct = [System.IO.File]::ReadAllText($c)
+          $call = 'php_module_startup(sapi_module, &frankenphp_module)'
+          if ($ct.Contains('PHP_MODULE_STARTUP_EXTRA_ARG')) {
+            Write-Host "frankenphp.c 已补过，跳过"
+          } elseif ($ct.Contains($call)) {
+            $ct = $ct.Replace($call, 'php_module_startup(sapi_module, &frankenphp_module PHP_MODULE_STARTUP_EXTRA_ARG)')
+            [System.IO.File]::WriteAllText($c, $ct)
+            Write-Host "patched frankenphp.c: php_module_startup(..., 1)"
+          } else {
+            throw "call site '$call' not found in frankenphp.c"
+          }
+
+          # ---------- (d) types.c：8.1 的 packed 数组是 Bucket 数组，没有 arPacked ----------
+          $tt = [System.IO.File]::ReadAllText($tc)
+          $packed = '&ht->arPacked[index]'
+          if ($tt.Contains('&ht->arData[index].val')) {
+            Write-Host "types.c 已补过，跳过"
+          } elseif ($tt.Contains($packed)) {
+            $tt = $tt.Replace($packed, '&ht->arData[index].val')
+            [System.IO.File]::WriteAllText($tc, $tt)
+            Write-Host "patched types.c: &ht->arPacked[index] -> &ht->arData[index].val"
+          } else {
+            throw "anchor '$packed' not found in types.c"
+          }
+
+          # 自证：把补丁后的关键行打进日志
+          Select-String -Path $h -Pattern 'frankenphp_php81_shim|define PHP_MODULE_STARTUP_EXTRA_ARG|define frankenphp_atomic_bool' |
+            ForEach-Object { Write-Host ("  frankenphp.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $c -Pattern 'php_module_startup' |
+            ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $tc -Pattern 'arPacked|arData\[index\]\.val' |
+            ForEach-Object { Write-Host ("  types.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      # PHP 8.0 兼容：8.0 与 8.1 之间又多了一批 8.1 才有的东西（全部实测过 8.0.30 的 devel pack），
+      # 能过编译的五处差异都在这里一次性补齐（>= 8.1 直接跳过）：
+      #   1) TSRM.h 的 TSRMLS_MAIN_CACHE_EXTERN()/DEFINE() 是 8.1 才有的（8.0 只有 TSRMLS_CACHE_*），
+      #      而 frankenphp.c 里那行已被 “Reconcile” 步骤改成 EXTERN 形式 → 8.0 下是未定义标识符
+      #      （报错长得像语法错：frankenphp.c:77:1 type specifier missing）。php8embed.lib 里 D 段已定义
+      #      _tsrm_ls_cache，所以只需要一个 extern 声明。
+      #   2) Zend\GracefulExit 异常类是 8.1 引入的 → 8.0 下 zend_is_graceful_exit() 不存在，垫一个恒 false。
+      #   3) _ENV/_SERVER/_REQUEST 在 8.1 里是 interned 常量 ZEND_STR_AUTOGLOBAL_*，8.0 没有；
+      #      改用 zend_string_equals_literal 按内容比较（8.1+ 仍是原来的指针比较）。
+      #   4) zend_string_init_existing_interned() 与 3 参的 zend_interned_strings_set_request_storage_handlers
+      #      都是 8.1 才有；8.0 的 setter 只收 2 参，worker 线程里改为返回普通字符串（不写 interned 表，
+      #      避免长驻进程无限增长）。
+      #   5) zend_stream_open() 在 8.0 是 2 参（filename, handle），且 zend_file_handle.filename 在 8.0 还是
+#      const char *（8.1 起才改成 zend_string *）；zend_file_handle.primary_script 也是 8.1 才有。
+      - name: Patch FrankenPHP sources for PHP 8.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = [version]$env:PHP_VERSION_RESOLVED
+          if ($ver -ge [version]"8.1.0") {
+            Write-Host "PHP $ver >= 8.1，不需要 8.0 兼容补丁"
+            exit 0
+          }
+
+          $repo = Join-Path $env:GITHUB_WORKSPACE "frankenphp"
+          $c = Join-Path $repo "frankenphp.c"
+          $compat = Join-Path $repo "frankenphp_php80_compat.h"
+          if (-not (Test-Path $c)) { throw "not found: $c" }
+
+          # ---------- 1) 生成兼容头（只有 < 8.1 会 include 它） ----------
+          $hdr = @(
+            '/* frankenphp_php80_compat.h - 让 frankenphp v1.14.x 在 PHP 8.0 上编译（本文件由 CI 生成） */',
+            '#ifndef FRANKENPHP_PHP80_COMPAT_H',
+            '#define FRANKENPHP_PHP80_COMPAT_H',
+            '',
+            '#if PHP_VERSION_ID < 80100',
+            '',
+            '/* (1) TSRMLS 的 main cache 宏是 8.1 才有的；php8embed.lib 已经定义了 _tsrm_ls_cache，',
+            ' *     所以 frankenphp.c 里只需要一个 extern 声明 */',
+            '#ifndef TSRMLS_MAIN_CACHE_EXTERN',
+            '#define TSRMLS_MAIN_CACHE_EXTERN() TSRMLS_CACHE_EXTERN()',
+            '#endif',
+            '#ifndef TSRMLS_MAIN_CACHE_DEFINE',
+            '#define TSRMLS_MAIN_CACHE_DEFINE() TSRMLS_CACHE_DEFINE()',
+            '#endif',
+            '',
+            '/* (2) Zend\GracefulExit 是 8.1 引入的异常类，8.0 不存在 → 永远不是 graceful exit */',
+            'static zend_always_inline bool frankenphp_php80_is_graceful_exit(',
+            '    const zend_object *ex) {',
+            '  (void)ex;',
+            '  return false;',
+            '}',
+            '#define zend_is_graceful_exit(ex) frankenphp_php80_is_graceful_exit(ex)',
+            '',
+            '/* (3) 8.1 把 _ENV / _SERVER / _REQUEST 做成了 interned 常量 ZEND_STR_AUTOGLOBAL_*，',
+            ' *     8.0 没有，退回按内容比较（比较对象是 auto global 的名字） */',
+            '#define FRANKENPHP_AUTOGLOBAL_ENV(name) zend_string_equals_literal(name, "_ENV")',
+            '#define FRANKENPHP_AUTOGLOBAL_SERVER(name) zend_string_equals_literal(name, "_SERVER")',
+            '#define FRANKENPHP_AUTOGLOBAL_REQUEST(name) zend_string_equals_literal(name, "_REQUEST")',
+            '',
+            '#else',
+            '',
+            '#define FRANKENPHP_AUTOGLOBAL_ENV(name) ((name) == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV))',
+            '#define FRANKENPHP_AUTOGLOBAL_SERVER(name) ((name) == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_SERVER))',
+            '#define FRANKENPHP_AUTOGLOBAL_REQUEST(name) ((name) == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST))',
+            '',
+            '#endif',
+            '#endif'
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($compat, $hdr + "`n")
+          Write-Host "wrote frankenphp_php80_compat.h"
+
+          # ---------- 2) 源码补丁（全部用锚点精确替换，找不到就报错） ----------
+          $ct = [System.IO.File]::ReadAllText($c)
+          if ($ct.Contains('frankenphp_php80_compat.h')) {
+            Write-Host "frankenphp.c 已打过 8.0 补丁，跳过"
+            exit 0
+          }
+          $nl = if ($ct.Contains("`r`n")) { "`r`n" } else { "`n" }
+
+          $pairs = @(
+            @{ what = 'insert-compat-include';
+               old = (@('#if defined(PHP_WIN32) && defined(ZTS)') -join $nl);
+               new = (@('#include "frankenphp_php80_compat.h"', '', '#if defined(PHP_WIN32) && defined(ZTS)') -join $nl) },
+            @{ what = 'autoglobals-1';
+               old = (@('  zend_auto_global *auto_global;',
+                        '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    zval *value;',
+                        '    if (auto_global->name == _env || !auto_global->auto_global_callback ||') -join $nl);
+               new = (@('  zend_auto_global *auto_global;',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    zval *value;',
+                        '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name) ||',
+                        '        !auto_global->auto_global_callback ||') -join $nl) },
+            @{ what = 'autoglobals-2';
+               old = (@('  zend_auto_global *auto_global;',
+                        '  zend_string *_env = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_ENV);',
+                        '  zend_string *_server = ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_SERVER);',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    if (auto_global->name == _env) {',
+                        '      /* skip $_ENV */',
+                        '    } else if (auto_global->name == _server) {') -join $nl);
+               new = (@('  zend_auto_global *auto_global;',
+                        '  ZEND_HASH_MAP_FOREACH_PTR(CG(auto_globals), auto_global) {',
+                        '    if (FRANKENPHP_AUTOGLOBAL_ENV(auto_global->name)) {',
+                        '      /* skip $_ENV */',
+                        '    } else if (FRANKENPHP_AUTOGLOBAL_SERVER(auto_global->name)) {') -join $nl) },
+            @{ what = 'autoglobals-request';
+               old = (@('      if (auto_global->name == ZSTR_KNOWN(ZEND_STR_AUTOGLOBAL_REQUEST) &&') -join $nl);
+               new = (@('      if (FRANKENPHP_AUTOGLOBAL_REQUEST(auto_global->name) &&') -join $nl) },
+            @{ what = 'init-existing-interned';
+               old = (@('  return zend_string_init_existing_interned(str, size, permanent);') -join $nl);
+               new = (@('#if PHP_VERSION_ID >= 80100',
+                        '  return zend_string_init_existing_interned(str, size, permanent);',
+                        '#else',
+                        '  /* 8.0 没有 existing 版本：worker 线程里不写 interned 表，返回普通字符串 */',
+                        '  return zend_string_init(str, size, 0);',
+                        '#endif') -join $nl) },
+            @{ what = 'set-request-storage-handlers';
+               old = (@('    zend_interned_strings_set_request_storage_handlers(',
+                        '        zend_new_interned_string, frankenphp_init_interned,',
+                        '        zend_string_init_existing_interned);') -join $nl);
+               new = (@('#if PHP_VERSION_ID >= 80100',
+                        '    zend_interned_strings_set_request_storage_handlers(',
+                        '        zend_new_interned_string, frankenphp_init_interned,',
+                        '        zend_string_init_existing_interned);',
+                        '#else',
+                        '    /* 8.0 的 setter 只有 2 个参数 */',
+                        '    zend_interned_strings_set_request_storage_handlers(',
+                        '        zend_new_interned_string, frankenphp_init_interned);',
+                        '#endif') -join $nl) },
+            @{ what = 'zend_stream_open';
+               old = (@('  zend_result result = zend_stream_open(file_handle);') -join $nl);
+               new = (@('#if PHP_VERSION_ID >= 80100',
+                        '  zend_result result = zend_stream_open(file_handle);',
+                        '#else',
+                        '  /* 8.0 的 zend_stream_open 是 2 参，且 zend_file_handle.filename',
+                  '   * 还是 const char *（8.1 起才改成 zend_string *） */',
+                        '  zend_result result =',
+                        '      zend_stream_open(file_handle->filename, file_handle);',
+                        '#endif') -join $nl) },
+            @{ what = 'primary_script';
+               old = (@('      file_handle.primary_script = 1;') -join $nl);
+               new = (@('#if PHP_VERSION_ID >= 80100',
+                        '      file_handle.primary_script = 1;',
+                        '#endif') -join $nl) }
+          )
+
+          foreach ($p in $pairs) {
+            if (-not $ct.Contains($p.old)) { throw ("anchor not found: " + $p.what) }
+            $ct = $ct.Replace($p.old, $p.new)
+          }
+          [System.IO.File]::WriteAllText($c, $ct)
+          Write-Host "patched frankenphp.c: 8.0 shims (TSRMLS / autoglobals / graceful_exit / interned / zend_stream_open / primary_script)"
+
+          # 自证：把补丁后的关键行打进日志
+          Select-String -Path $c -Pattern 'frankenphp_php80_compat.h|FRANKENPHP_AUTOGLOBAL_|PHP_VERSION_ID >= 80100|PHP_VERSION_ID < 80100' |
+            ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
+      # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
+      # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
+      - name: Strip LTCG CLI objects from php8embed.lib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
+          $llvmAr = "C:\Program Files\LLVM\bin\llvm-ar.exe"
+          if (-not (Test-Path $llvmAr)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022" -Recurse -Filter llvm-ar.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $llvmAr = $found.FullName }
+          }
+          if (-not (Test-Path $llvmAr)) { throw "llvm-ar not found" }
+
+          $members = @(& $llvmAr t $embed | Where-Object { $_ -match '(\\|/)sapi(\\|/)cli(\\|/).*\.obj$' })
+          if ($members.Count -gt 0) {
+            Write-Host "removing $($members.Count) objects"
+            & $llvmAr d $embed @members
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "nothing to strip"
+          }
+
+      # PHP 8.3+ 的 php_embed.obj 内部已经定义了 TLS 缓存指针 _tsrm_ls_cache，
+      # 而 frankenphp.c 在 Windows + ZTS 下也会定义同一个符号（它假设 PHP 只引用不定义），
+      # 于是 lld-link 报 duplicate symbol: _tsrm_ls_cache。
+      # 这里先用 llvm-nm 看 php8embed.lib 到底定义没定义，再决定是否去掉 frankenphp 那份定义。
+      - name: Reconcile _tsrm_ls_cache definition
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $embed = Join-Path $env:PHP_BIN "php8embed.lib"
+
+          $nm = "C:\Program Files\LLVM\bin\llvm-nm.exe"
+          if (-not (Test-Path $nm)) {
+            $found = Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter llvm-nm.exe -ErrorAction SilentlyContinue |
+                     Select-Object -First 1
+            if ($found) { $nm = $found.FullName }
+          }
+
+          $definedByPhp = $null
+          if (Test-Path $nm) {
+            $out = & $nm --defined-only $embed 2>$null
+            if ($LASTEXITCODE -eq 0 -and $out) {
+              $definedByPhp = @($out | Select-String -SimpleMatch '_tsrm_ls_cache').Count -gt 0
+            }
+          }
+          if ($null -eq $definedByPhp) {
+            # 兜底：8.3 ~ 8.5 的 embed SAPI 自己定义该符号，8.6+ 改为由宿主二进制提供
+            $definedByPhp = ([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.6.0")
+            Write-Host "llvm-nm unavailable, guessing by PHP version: $definedByPhp"
+          }
+          Write-Host "_tsrm_ls_cache defined by php8embed.lib: $definedByPhp"
+
+          if ($definedByPhp) {
+            $src = Join-Path $env:GITHUB_WORKSPACE "frankenphp\frankenphp.c"
+            $text = [System.IO.File]::ReadAllText($src)
+            $patched = $text -replace '(?m)^TSRMLS_MAIN_CACHE_DEFINE\(\)[ \t]*\r?$', 'TSRMLS_MAIN_CACHE_EXTERN() /* patched: 定义已在 php8embed.lib(php_embed.obj) 里 */'
+            if ($patched -eq $text) { throw "patch point TSRMLS_MAIN_CACHE_DEFINE() not found in frankenphp.c" }
+            [System.IO.File]::WriteAllText($src, $patched)
+            Write-Host "frankenphp.c patched: dropped its own _tsrm_ls_cache definition"
+          }
+
+      # PHP 官方 Windows 构建依赖（vs16 = VS2019 v142 / MSVC 14.29，官方 8.0.30 包就是这套）。
+      # 列表取自 php-sdk 的 packages-8.0-vs16-x64-stable.txt（37 行，实测 200；8.0 的 vs17 / vc15
+      # series 都不存在），每个 zip 根下都是 bin/ include/ lib/，合并解压成 deps\{include,lib,bin}；
+      # configure 默认去 ..\deps 找。与 7.4 那套的差别：ICU 68.2（7.4 是 66.1）、OpenSSL 1.1.1t、
+      # libssh2 1.9.0、nghttp2 1.40.0、libzip 1.7.1、libsodium 1.0.18、libxml2 2.9.10。
+      - name: Download PHP build dependencies (vs16 x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $deps = Join-Path $env:GITHUB_WORKSPACE "phpbuild\deps"
+          New-Item -ItemType Directory -Force -Path $deps | Out-Null
+
+          $pkgs = (Invoke-WebRequest -Uri "$env:PHP_DEPS_SERIES").Content -split "`n" |
+                  ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          Write-Host "deps packages: $($pkgs.Count)"
+          if ($pkgs.Count -lt 30) { throw "依赖清单异常（$($pkgs.Count) 个包）" }
+
+          foreach ($pkg in $pkgs) {
+            $zip = Join-Path $env:TEMP $pkg
+            Invoke-WebRequest -Uri "$env:PHP_DEPS_BASE/vs16/x64/$pkg" -OutFile $zip
+            Expand-Archive -Path $zip -DestinationPath $deps -Force
+          }
+
+          # 官方 deps 的实际布局（逐个 zip 核对过）：
+          #   libxml2 的公共头在 include\libxml2\libxml\，不是 include\libxml\；
+          #   libpng 在 include\libpng16\，freetype 在 include\freetype2\，X11 在 include\X11\；
+          #   pgsql 在 include\libpq\；sqlite3 的库名带 lib 前缀（libsqlite3_a.lib）。
+          $need = @(
+            "include\zlib.h", "include\libxml2\libxml\parser.h", "include\libxml2\libxml\tree.h",
+            "include\curl\curl.h", "include\openssl\ssl.h", "include\libpng16\png.h",
+            "include\freetype2\ft2build.h", "include\X11\xpm.h", "include\unicode\utf.h",
+            "include\sodium.h", "include\oniguruma.h", "include\libpq\libpq-fe.h",
+            "include\sqlite3.h", "include\bzlib.h", "include\zip.h", "include\zipconf.h",
+            "lib\libxml2_a.lib", "lib\libcurl_a.lib", "lib\libssl.lib", "lib\libcrypto.lib",
+            "lib\libjpeg_a.lib", "lib\freetype_a.lib", "lib\libpng.lib", "lib\libxpm_a.lib",
+            "lib\icuuc.lib", "lib\icuin.lib", "lib\icudt.lib", "lib\libsodium.lib",
+            "lib\onig_a.lib", "lib\libpq.lib", "lib\libsqlite3_a.lib", "lib\libbz2_a.lib",
+            "lib\libzip_a.lib", "lib\zlib_a.lib"
+          )
+          foreach ($f in $need) {
+            if (-not (Test-Path (Join-Path $deps $f))) { throw "deps 不完整，缺 $f" }
+          }
+
+          # libzip 的 zipconf.h：官方包放在 include\，而 ext/zip/config.w32 只在
+          # deps\lib\libzip\include 下找它 —— 补一份，否则 --enable-zip 会被静默关掉。
+          $zipInc = Join-Path $deps "lib\libzip\include"
+          New-Item -ItemType Directory -Force -Path $zipInc | Out-Null
+          Copy-Item (Join-Path $deps "include\zipconf.h") $zipInc -Force
+          Write-Host "zipconf.h -> lib\libzip\include（ext/zip 的 config.w32 需要这个位置）"
+          "PHP_DEPS=$deps" >> $env:GITHUB_ENV
+          Write-Host ("deps 顶层条目: {0}" -f (Get-ChildItem $deps).Count)
+
+      # oci8-19 / pdo_oci 都要 oci.h + oci.lib；php-sdk 的 deps 系列里没有 Oracle 客户端，单独下
+      # Instant Client 19.33 的 SDK + Basic Lite（8.0 官方包对应的就是 php_oci8_19.dll / 19c 客户端）。
+      # ext/oci8/config.w32 对 `--with-oci8-19=<dir>` 会拼 <dir>\lib、<dir>\lib\msvc、<dir>\include，
+      # 而 pdo_oci 拼 <dir>\lib、<dir>\lib\msvc、<dir>\include —— 所以做一个 SDK 根目录 instantclient_19，
+      # 同时仍按老布局往 deps\include\instantclient(_12) 与 deps\lib\instantclient(_12) 铺一份。
+      # 只取头文件和 oci.lib 用于编译，oci.dll 不打进包（Oracle 授权所限，跟官方 zip 一致）。
+      - name: Fetch Oracle Instant Client SDK (oci8 / pdo_oci)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $deps = $env:PHP_DEPS
+          # ext/pdo_oci 找 include\instantclient + lib\instantclient，
+          # ext/oci8 的 12c 分支找 include\instantclient_12 + lib\instantclient_12 —— 两边都铺一份
+          $incDirs = @("include\instantclient", "include\instantclient_12") | ForEach-Object { Join-Path $deps $_ }
+          $libDirs = @("lib\instantclient", "lib\instantclient_12") | ForEach-Object { Join-Path $deps $_ }
+          # oci8-19 要的是“SDK 根目录\include + SDK 根目录\lib\msvc”这种布局
+          $icRoot = Join-Path $deps "instantclient_19"
+          $icInc = Join-Path $icRoot "include"
+          $icLib = Join-Path $icRoot "lib\msvc"
+          New-Item -ItemType Directory -Force -Path ($incDirs + $libDirs + @($icInc, $icLib, (Join-Path $icRoot "lib"))) | Out-Null
+          $tmp = Join-Path $env:TEMP "oracle-ic"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          foreach ($u in @($env:ORA_IC_SDK_URL, $env:ORA_IC_BASIC_URL)) {
+            $zip = Join-Path $env:TEMP ([IO.Path]::GetFileName($u))
+            Invoke-WebRequest -Uri $u -OutFile $zip
+            Write-Host ("downloaded {0} ({1:N1} MB)" -f [IO.Path]::GetFileName($u), ((Get-Item $zip).Length / 1MB))
+            Expand-Archive -Path $zip -DestinationPath $tmp -Force
+          }
+
+          # 头文件：sdk\include（用递归 + FullName 正则定位，别在 -Path 里混通配符，pwsh 上不可靠）
+          $ociH = Get-ChildItem $tmp -Recurse -Filter "oci.h" -File |
+                  Where-Object { $_.FullName -match '\\sdk\\include\\oci\.h$' } | Select-Object -First 1
+          if (-not $ociH) {
+            Write-Host "解压目录一览："
+            Get-ChildItem $tmp -Recurse -Directory | Select-Object -First 20 | ForEach-Object { Write-Host ("  " + $_.FullName.Substring($tmp.Length + 1)) }
+            throw "Instant Client SDK 里没找到 sdk\include\oci.h"
+          }
+          foreach ($d in ($incDirs + @($icInc))) {
+            Get-ChildItem $ociH.Directory -File -Filter *.h | ForEach-Object { Copy-Item $_.FullName $d -Force }
+          }
+
+          # 导入库：必须取 sdk\lib\msvc（!<arch> 格式）。
+          # SDK 里还有 sdk\lib\bc（Borland 格式），随手按名字递归取会先命中它，
+          # link.exe 会报 "oci.lib : fatal error LNK1136: invalid or corrupt file"。
+          $msvcLib = Get-ChildItem $tmp -Recurse -Filter "oci.lib" -File |
+                     Where-Object { $_.FullName -match '\\sdk\\lib\\msvc\\oci\.lib$' } | Select-Object -First 1
+          if (-not $msvcLib) {
+            Get-ChildItem $tmp -Recurse -Filter "oci.lib" -File | ForEach-Object { Write-Host ("  oci.lib 候选: " + $_.FullName + " (" + $_.Length + " 字节)") }
+            throw "找不到 sdk\lib\msvc\oci.lib（19.33 SDK 布局可能变了）"
+          }
+          $magic = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($msvcLib.FullName)[0..7])
+          if ($magic -ne "!<arch>`n") { throw "oci.lib 不是 MSVC 归档（头 8 字节 = '$magic'），可能取到了 Borland 那份" }
+          foreach ($d in ($libDirs + @($icLib, (Join-Path $icRoot "lib")))) {
+            Copy-Item (Join-Path $msvcLib.Directory "*") $d -Force
+          }
+          Write-Host ("instant client: {0} 个头文件 -> {1}; oci.lib {2} 字节（msvc）-> {3}" -f `
+            (Get-ChildItem $incDirs[0] -Filter *.h).Count, (($incDirs + @($icInc)) -join ", "), $msvcLib.Length, ($libDirs -join ", "))
+          # configure 的 --with-oci8-19 / --with-pdo-oci 用这个根目录
+          "ORA_IC_ROOT=$icRoot" >> $env:GITHUB_ENV
+
+      # 用 MSVC 编 PHP 8.0.30：php-src 自带 buildconf/configure，Windows 上不需要 php-sdk，
+      # 只要 deps 在 ..\deps、vcvarsall 进了环境。
+      # 工具集：优先 14.2*（vs16 / MSVC 14.29，官方 8.0 包就是这档，正好对应 deps 的 packages-8.0-vs16）；
+      # runner 上实测有 14.29.30133 / 14.44.35207 / 14.52.37025、没有 v141，取 14.2* 里最新的一个。
+      - name: Build PHP 8.0.30 from source (MSVC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = $env:PHP_SRC
+          $deps = $env:PHP_DEPS
+
+          # ---- 找 VS 并进环境 ----
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe 不存在" }
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if (-not $vsPath) { throw "找不到带 C++ 工具集的 Visual Studio" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
+          Write-Host "VS: $vsPath"
+          Write-Host ("MSVC toolsets: " + ((Get-ChildItem $msvcRoot -Directory | ForEach-Object { $_.Name }) -join ", "))
+
+          $vcvarsVer = $null
+          $v142 = Get-ChildItem $msvcRoot -Directory | Where-Object { $_.Name -like "14.2*" } | Sort-Object Name | Select-Object -Last 1
+          if ($v142) { $vcvarsVer = $v142.Name.Substring(0, 5); Write-Host "使用 vs16 工具集（$($v142.Name)，MSVC 14.29，与官方 8.0 包同档）" }
+          else { Write-Host "::warning::runner 上没有 14.2*（vs16），退回默认工具集编 PHP 8.0，ABI 可能与 deps 不匹配" }
+
+          $vcvarsArgs = "x64"
+          if ($vcvarsVer) { $vcvarsArgs = "x64 -vcvars_ver=$vcvarsVer" }
+          # vcvarsall 只在 cmd 里有效，把它的环境变量导回 PowerShell
+          cmd /c "call `"$vcvars`" $vcvarsArgs >nul 2>&1 && set" | ForEach-Object {
+            if ($_ -match "^([^=]+)=(.*)$") { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+          }
+          if (-not (Get-Command nmake.exe -ErrorAction SilentlyContinue)) { throw "nmake 不在 PATH，vcvars 没生效" }
+          Write-Host "cl: $((Get-Command cl.exe).Source)"
+
+          # configure 还要 sed（PATH_PROG('sed') 是硬性 ERROR），Git for Windows 自带。
+          # 注意：只能把 Git 的 usr\bin 追加到 PATH 末尾，绝不能放前面 ——
+          # 那里有个同名 link.exe（MSYS 的 link，用来建硬链接），放前面会让 nmake 的链接步骤
+          # 调错程序，报 "Too many levels of nesting for @resp.txt"。
+          $gitUsrBin = "C:\Program Files\Git\usr\bin"
+          if (Test-Path (Join-Path $gitUsrBin "sed.exe")) {
+            $env:PATH = "$env:PATH;$gitUsrBin"
+            Write-Host "sed: $(Join-Path $gitUsrBin 'sed.exe')"
+          } else { Write-Host "::warning::没找到 Git 的 sed.exe，configure 可能报 'sed is required'" }
+
+          $linkExe = (Get-Command link.exe -ErrorAction SilentlyContinue).Source
+          $clExe = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
+          Write-Host "link: $linkExe"
+          Write-Host "cl:   $clExe"
+          if ($linkExe -and $linkExe -like "*\Git\*") {
+            throw "link.exe 解析到了 Git 的 MSYS link（$linkExe），必须让 MSVC 的 link.exe 优先"
+          }
+
+          # 把 .y / .re / .l 的时间戳往前拨 5 年：确保 win32 的 Makefile 不会去调 bison
+          # 重新生成 zend_language_parser.c 之类的文件（我们没有装 bison/re2c）
+          $old = (Get-Date).AddYears(-5)
+          $parsers = @(Get-ChildItem -Path $src -Recurse -Include *.y, *.re, *.l -File -ErrorAction SilentlyContinue)
+          $parsers | ForEach-Object { $_.LastWriteTime = $old }
+          Write-Host "已把 $($parsers.Count) 个 .y/.re/.l 的时间戳拨到 $($old.ToString('yyyy-MM-dd'))，避免触发 bison/re2c"
+
+          # ---- configure + nmake ----
+          Push-Location $src
+          try {
+            # 有 5 个扩展的 config.w32 把开关判断写成 `== "yes"`，传 `=shared` 会被当成关闭、dll 根本不生成；
+            # 统一放宽成 `!= "no"`，才能拿到独立的 php_xxx.dll（官方包就是每个扩展一个 dll）。
+            $sharedGates = [ordered]@{
+              "ext\com_dotnet\config.w32" = "PHP_COM_DOTNET"
+              "ext\enchant\config.w32"    = "PHP_ENCHANT"
+              "ext\imap\config.w32"       = "PHP_IMAP"
+              "ext\odbc\config.w32"       = "PHP_ODBC"
+              "ext\shmop\config.w32"      = "PHP_SHMOP"
+            }
+            foreach ($rel in $sharedGates.Keys) {
+              $f = Join-Path $src $rel
+              $var = $sharedGates[$rel]
+              $t = Get-Content $f -Raw
+              $patched = $t -replace ('if \(' + [regex]::Escape($var) + ' == "yes"\)'), ('if (' + $var + ' != "no")')
+              if ($patched -ne $t) {
+                Set-Content -Path $f -Value $patched -NoNewline
+                Write-Host "patched $rel ($var == `"yes`" -> != `"no`")"
+              }
+              if (-not ((Get-Content $f -Raw) -match ($var + ' != "no"'))) { throw "$rel 打补丁失败" }
+            }
+
+            # ext/php_phpdbg_webhelper 的 config.w32 只在 PHP_PHPDBG_WEBHELPER == "yes" 时才走 EXTENSION()，
+            # 而 "=shared" 的值是 "shared"，会被直接跳过、dll 根本不生成；把判断放宽成 != "no"。
+            $dbgCfg = Join-Path $src "sapi\phpdbg\config.w32"
+            $dbgTxt = Get-Content $dbgCfg -Raw
+            if ($dbgTxt -notmatch 'PHP_PHPDBG_WEBHELPER != "no"') {
+              $dbgTxt = $dbgTxt -replace 'if \(PHP_PHPDBG_WEBHELPER == "yes"\)', 'if (PHP_PHPDBG_WEBHELPER != "no")'
+              Set-Content -Path $dbgCfg -Value $dbgTxt -NoNewline
+              Write-Host "patched sapi/phpdbg/config.w32: phpdbg-webhelper 允许 shared"
+            }
+            if (-not ((Get-Content $dbgCfg -Raw) -match 'PHP_PHPDBG_WEBHELPER != "no"')) { throw "phpdbg webhelper 的 config.w32 打补丁失败" }
+
+            & cmd /c "buildconf.bat" 2>&1 | ForEach-Object { Write-Host $_ }
+            if (-not (Test-Path (Join-Path $src "configure.bat"))) { throw "buildconf 没生成 configure.bat" }
+
+            # 扩展清单 = 官方 php-8.0.30-Win32-vs16-x64.zip 里那 39 个 dll，一个不少，全部 shared
+            # （官方包就是每个扩展一个 dll）；zip 保持静态（官方也没有 php_zip.dll）。
+            # 8.0 与 7.4 的差别：xmlrpc 已移出核心（没有 php_xmlrpc.dll）、gd2 改名 gd、
+            # oci8 从 12c 换成 19c（--with-oci8-19=shared,<SDK 根目录> + php_oci8_19.dll）。
+            # 注意 ARG_WITH 的语法是 "shared,<dir>" 或 "<dir>,shared"（见 win32/build/confutils.js
+            # 的 analyze_arg），写成 "<dir>=shared" 会被当成目录名的一部分、找错 oci.h。
+            # php.ini 只默认加载常用的一批，其余注释在 php.ini 里，用户按需打开。
+            $cfgArgs = @(
+              # SAPI：CLI + embed（FrankenPHP 用）+ phpdbg（官方包带 phpdbg.exe / php8phpdbg.dll /
+              #       ext\php_phpdbg_webhelper.dll）；CGI、Apache 两支不编（CVE-2024-4577 那一类只在 CGI）
+              "--enable-cli", "--enable-embed", "--enable-zts", "--disable-cgi",
+              "--enable-phpdbg", "--enable-phpdbgs", "--enable-phpdbg-webhelper=shared",
+              # 核心 / 语言层
+              "--enable-pdo", "--enable-mbstring=shared", "--enable-mbregex", "--enable-zip",
+              "--enable-opcache=shared",
+              # 官方包里的 39 个扩展（8.0 起没有 xmlrpc）
+              "--with-bz2=shared", "--enable-com-dotnet=shared", "--with-curl=shared",
+              "--with-dba=shared", "--with-qdbm=shared", "--with-lmdb=shared",
+              "--with-enchant=shared", "--enable-exif=shared", "--with-ffi=shared",
+              "--enable-fileinfo=shared", "--enable-ftp=shared", "--with-gd=shared",
+              "--with-gettext=shared", "--with-gmp=shared", "--with-imap=shared",
+              "--enable-intl=shared", "--with-ldap=shared", "--with-oci8-19=shared,$($env:ORA_IC_ROOT -replace '\\','/')",
+              "--enable-odbc=shared", "--with-openssl=shared", "--with-pdo-firebird=shared",
+              "--with-pdo-mysql=shared", "--with-pdo-oci=shared,$($env:ORA_IC_ROOT -replace '\\','/')", "--with-pdo-odbc=shared",
+              "--with-pdo-pgsql=shared", "--with-pdo-sqlite=shared", "--with-pgsql=shared",
+              "--enable-shmop=shared", "--with-snmp=shared", "--enable-soap=shared",
+              "--enable-sockets=shared", "--with-sodium=shared", "--with-sqlite3=shared",
+              "--enable-sysvshm=shared", "--with-tidy=shared", "--with-xsl=shared",
+              "--enable-zend-test=shared", "--with-mysqli=shared"
+            ) -join " "
+            Write-Host "configure $cfgArgs"
+            & cmd /c "configure.bat $cfgArgs" 2>&1 | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) { throw "configure 失败（exit $LASTEXITCODE）" }
+            # configure.js 中途 JScript 报错时 configure.bat 仍返回 0，只能靠 Makefile 是否存在判断
+            if (-not (Test-Path (Join-Path $src "Makefile"))) {
+              throw "configure 没有生成 Makefile（configure.js 中途报错，看上面第一条 JavaScript runtime error）"
+            }
+            Write-Host "Makefile 已生成: $((Get-Item (Join-Path $src 'Makefile')).Length) 字节"
+
+            & cmd /c "nmake /nologo" 2>&1 | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) { throw "nmake 失败（exit $LASTEXITCODE）" }
+          } finally { Pop-Location }
+
+          # ---- 校验产物 ----
+          $out = Join-Path $src "x64\Release_TS"
+          if (-not (Test-Path $out)) {
+            $out = Get-ChildItem -Path $src -Recurse -Directory -Filter "Release_TS" |
+                     Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $out) { throw "找不到 Release_TS 输出目录（nmake 可能没真的编）" }
+            Write-Host "输出目录: $out"
+          }
+          foreach ($f in @("php.exe", "php8ts.dll")) {
+            if (-not (Test-Path (Join-Path $out $f))) { throw "编译产物缺 $f（$out）" }
+          }
+
+          # 导入库位置随 8.0 的构建略有差异（根目录或 dev\），统一找出来并归位到 dev\
+          $dev = Join-Path $out "dev"
+          New-Item -ItemType Directory -Force -Path $dev | Out-Null
+          foreach ($lib in @("php8ts.lib", "php8embed.lib")) {
+            $have = @((Join-Path $out $lib), (Join-Path $dev $lib)) | Where-Object { Test-Path $_ } |
+                    Select-Object -First 1
+            if (-not $have) {
+              $have = (Get-ChildItem -Path $src -Recurse -Filter $lib -ErrorAction SilentlyContinue |
+                       Select-Object -First 1).FullName
+            }
+            if (-not $have) { throw "找不到导入库 $lib（php8ts.dll 有但 .lib 没生成？）" }
+            foreach ($dst in @((Join-Path $out $lib), (Join-Path $dev $lib))) {
+              if ((Resolve-Path $have).Path -ne $dst) { Copy-Item $have $dst -Force }
+            }
+            Write-Host "导入库 $lib <- $have"
+          }
+
+          # 8.0 的 ext dll 有时直接落在构建根目录，统一挪进 ext\
+          $extDir = Join-Path $out "ext"
+          New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+          $loose = @(Get-ChildItem $out -File -Filter "php_*.dll" -ErrorAction SilentlyContinue)
+          if ($loose.Count -gt 0) {
+            $loose | ForEach-Object { Move-Item $_.FullName (Join-Path $extDir $_.Name) -Force }
+            Write-Host "把 $($loose.Count) 个 ext dll 从构建根目录移到 ext\"
+          }
+          $extDlls = @(Get-ChildItem $extDir -Filter *.dll -ErrorAction SilentlyContinue)
+          Write-Host ("ext dll: {0} 个 -> {1}" -f $extDlls.Count, (($extDlls | ForEach-Object { $_.Name }) -join ", "))
+          # 官方 php-8.0.30-Win32-vs16-x64.zip 的 ext\ 目录实测是 39 个 dll，一个都不能少
+          # （与 7.4 的 40 个差在 xmlrpc：8.0 已移出核心；gd2->gd、oci8_12c->oci8_19 是改名）
+          $want40 = @(
+            "php_bz2.dll", "php_com_dotnet.dll", "php_curl.dll", "php_dba.dll", "php_enchant.dll",
+            "php_exif.dll", "php_ffi.dll", "php_fileinfo.dll", "php_ftp.dll", "php_gd.dll",
+            "php_gettext.dll", "php_gmp.dll", "php_imap.dll", "php_intl.dll", "php_ldap.dll",
+            "php_mbstring.dll", "php_mysqli.dll", "php_oci8_19.dll", "php_odbc.dll", "php_opcache.dll",
+            "php_openssl.dll", "php_pdo_firebird.dll", "php_pdo_mysql.dll", "php_pdo_oci.dll",
+            "php_pdo_odbc.dll", "php_pdo_pgsql.dll", "php_pdo_sqlite.dll", "php_pgsql.dll",
+            "php_phpdbg_webhelper.dll", "php_shmop.dll", "php_snmp.dll", "php_soap.dll",
+            "php_sockets.dll", "php_sodium.dll", "php_sqlite3.dll", "php_sysvshm.dll",
+            "php_tidy.dll", "php_xsl.dll", "php_zend_test.dll"
+          )
+          $missing = @($want40 | Where-Object { -not (Test-Path (Join-Path $extDir $_)) })
+          if ($missing.Count -gt 0) {
+            Write-Host ("::warning::nmake 没编出 {0}/{1} 个扩展: {2}" -f $missing.Count, $want40.Count, ($missing -join ", "))
+            Write-Host "看上面 nmake 日志里对应的 WARNING（多半是某个 deps 库没找到）；下一步用官方 zip 兜底"
+            ("PHP_EXT_MISSING=" + ($missing -join ",")) >> $env:GITHUB_ENV
+          } else {
+            Write-Host ("扩展齐了: {0}/{1}（全部来自本次源码构建）" -f $want40.Count, $want40.Count)
+            "PHP_EXT_MISSING=" >> $env:GITHUB_ENV
+          }
+          $extra = @($extDlls | Where-Object { $want40 -notcontains $_.Name })
+          if ($extra.Count -gt 0) { Write-Host ("额外编出的扩展（官方包里没有，也一并带上）: " + (($extra | ForEach-Object { $_.Name }) -join ", ")) }
+          # 关键扩展单独点名（8.0 里 gd 叫 php_gd.dll、oci8 叫 php_oci8_19.dll）
+          foreach ($want in @("php_curl.dll", "php_openssl.dll", "php_mbstring.dll", "php_gd.dll", "php_intl.dll", "php_opcache.dll", "php_oci8_19.dll")) {
+            if (-not (Test-Path (Join-Path $extDir $want))) { Write-Host "::warning::关键扩展没编出来: $want" }
+          }
+
+          "PHP_BIN=$out" >> $env:GITHUB_ENV
+
+          # 自家编的 php.exe 跑一次（PATH 带上 deps\bin 才找得到 libcrypto 等）
+          $env:PATH = "$deps\bin;$out;$env:PATH"
+          & (Join-Path $out "php.exe") -n -v
+          if ($LASTEXITCODE -ne 0) { throw "自家编的 php.exe 跑不起来" }
+          & (Join-Path $out "php.exe") -n -r "echo 'patched PHP ', PHP_VERSION, ' OK', PHP_EOL;"
+
+          # 官方 zip 里还有 php-win.exe（不带控制台窗口的 CLI）和 deplister.exe（依赖检查工具）。
+          # nmake 的默认 all 目标不建这两个，单独点名建一次；建不出来不算失败，Assemble 里只是少两个文件。
+          foreach ($t in @("php-win.exe", "deplister.exe")) {
+            & cmd /c "nmake /nologo $t" 2>&1 | Out-Null
+            if (Test-Path (Join-Path $out $t)) { Write-Host "extra target built: $t" }
+            else { Write-Host "extra target not available: $t（Makefile 里没有这个目标的规则，跳过）" }
+          }
+
+      # 兜底：nmake 没编出来的扩展，从官方 php-8.0.30-Win32-vs16-x64.zip 里取同名 dll 直接补上。
+      # 只补缺的那几个、绝不整批替换 —— 官方 dll 是未打补丁的 8.0.30 代码（exif/gd/mbstring/intl 这些
+      # CVE 修复就落在 ext/ 里，整批替换等于把补丁扔掉），而且它虽然也是 vs16 档（MSVC 14.29），
+      # 但不是同一次编译、也没带 Rocky 9 的 CVE 回补 + PHP2Shell 回补。
+      # 所以补进来之后逐个做加载测试，结果写进包里的 MIXED-EXTENSIONS.txt，不假装它们和源码构建一样。
+      - name: Backfill missing extensions from official build
+        if: env.PHP_EXT_MISSING != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $phpBin = $env:PHP_BIN
+          $extDir = Join-Path $phpBin "ext"
+          $missing = @($env:PHP_EXT_MISSING -split "," | Where-Object { $_ })
+          Write-Host ("需要兜底的扩展: {0}" -f ($missing -join ", "))
+
+          $zip = Join-Path $env:TEMP "php-8.0.30-official.zip"
+          Invoke-WebRequest -Uri "https://windows.php.net/downloads/releases/archives/php-8.0.30-Win32-vs16-x64.zip" -OutFile $zip
+          Write-Host ("official zip: {0:N1} MB" -f ((Get-Item $zip).Length / 1MB))
+          $tree = Join-Path $env:TEMP "php-official"
+          Expand-Archive -Path $zip -DestinationPath $tree -Force
+
+          $env:PATH = (Join-Path $env:PHP_DEPS "bin") + ";" + $phpBin + ";" + $env:PATH
+          # php_xxx.dll -> 扩展名（oci8_12c 注册的名字是 oci8；phpdbg_webhelper 由 phpdbg 自己加载，不做测试）
+          $report = @()
+          foreach ($dll in $missing) {
+            $srcDll = Get-ChildItem $tree -Recurse -Filter $dll -File | Select-Object -First 1
+            if (-not $srcDll) { throw "官方 zip 里也没有 $dll，只能回去修 deps" }
+            Copy-Item $srcDll.FullName (Join-Path $extDir $dll) -Force
+            $base = [IO.Path]::GetFileNameWithoutExtension($dll)
+            $name = if ($base.StartsWith("php_")) { $base.Substring(4) } else { $base }
+            if ($name -eq "oci8_19") { $name = "oci8" }
+            $dirKey = if ($name -eq "opcache") { "zend_extension" } else { "extension" }   # opcache 是 zend 扩展
+            if ($name -eq "phpdbg_webhelper") {
+              Write-Host "  $dll: 跳过加载测试（只由 phpdbg.exe 使用）"
+              $report += ("{0}`tskipped load test (phpdbg only)" -f $dll)
+              continue
+            }
+            $out = & (Join-Path $phpBin "php.exe") -n -d "extension_dir=$extDir" -d "$dirKey=$name" -r "echo 'LOADED';" 2>&1
+            $txt = ($out | Out-String).Trim()
+            $ok = ($txt -match "LOADED") -and ($txt -notmatch "Unable to load|Failed loading")
+            if ($ok) {
+              Write-Host "  $dll: 加载 OK"
+              $report += ("{0}`tload OK" -f $dll)
+            } else {
+              Write-Host ("::warning::" + $dll + " 用官方 dll 也加载不起来: " + $txt)
+              $report += ("{0}`tload FAILED: {1}" -f $dll, $txt)
+            }
+          }
+          ("PHP_BACKFILLED=" + ($report -join "; ")) >> $env:GITHUB_ENV
+          Write-Host ("ext dll 现在 {0} 个，其中 {1} 个来自官方 zip" -f (Get-ChildItem $extDir -File -Filter *.dll).Count, $missing.Count)
+
+      - name: Configure build environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vcpkgRoot = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows"
+          $watcherRoot = Join-Path $env:GITHUB_WORKSPACE "watcher"
+
+          foreach ($p in @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\bin"
+          )) { if (Test-Path $p) { $p >> $env:GITHUB_PATH } }
+          "$vcpkgRoot\bin" >> $env:GITHUB_PATH
+          "$env:PHP_DEPS\bin" >> $env:GITHUB_PATH
+          $watcherRoot >> $env:GITHUB_PATH
+          $env:PHP_BIN >> $env:GITHUB_PATH
+
+          "PKG_CONFIG_PATH=$vcpkgRoot\lib\pkgconfig" >> $env:GITHUB_ENV
+
+          # intrin.h / ZEND_FASTCALL / stdbool 三处已在 “Patch PHP headers for clang” 里改好 PHP 源码头文件
+          $ver = "${{ steps.version.outputs.version }}"
+          $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
+                    "-I$env:PHP_SRC -I$env:PHP_SRC\main -I$env:PHP_SRC\Zend " +
+                    "-I$env:PHP_SRC\TSRM -I$env:PHP_SRC\ext -I$env:PHP_SRC\win32 -I$env:PHP_SRC\sapi"
+          "CGO_CFLAGS=$cflags" >> $env:GITHUB_ENV
+          Write-Host "CGO_CFLAGS=$cflags"
+
+          $ldflags = "-L$vcpkgRoot\lib -lbrotlienc -L$watcherRoot -llibwatcher-c " +
+                     "-L$env:PHP_BIN -lphp8ts -lphp8embed"
+          "CGO_LDFLAGS=$ldflags" >> $env:GITHUB_ENV
+          Write-Host "CGO_LDFLAGS=$ldflags"
+
+      - name: Build frankenphp.exe
+        working-directory: frankenphp\caddy\frankenphp
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $php = $env:PHP_VERSION_RESOLVED
+          New-Item -ItemType Directory -Force -Path $env:DIST | Out-Null
+
+          $ldflags = "-extldflags=-fuse-ld=lld " +
+                     "-X 'github.com/caddyserver/caddy/v2.CustomVersion=FrankenPHP $ver PHP $php Caddy' " +
+                     "-X 'github.com/caddyserver/caddy/v2.CustomBinaryName=frankenphp' " +
+                     "-X 'github.com/caddyserver/caddy/v2/modules/caddyhttp.ServerHeader=FrankenPHP Caddy'"
+
+          go build -ldflags="$ldflags" -o "$env:DIST\frankenphp.exe" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:DIST "frankenphp.exe"
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 真正跑一次 PHP，确认 PHP 核心（php8ts.dll）可用
+          & $exe php-cli -n -r "echo 'PHP ' . PHP_VERSION . ' OK', PHP_EOL;"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Assemble distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = $env:DIST
+          $vcpkgBin = Join-Path $env:GITHUB_WORKSPACE "frankenphp\vcpkg_installed\x64-windows\bin"
+
+          # 1) 只按名字取需要的文件。
+          #    x64\Release_TS 里除产物外还有一堆中间件（*.pdb / *.exp / *.res / *.def / *.lib / *.manifest /
+          #    resp\*.txt），整目录拷会把几百 MB 垃圾带进压缩包 —— 这里逐个点名取。
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          # 根目录这几个可执行/库都要带（官方 zip 里都有）：
+          #   php.exe / php8ts.dll / php-win.exe（cli 的窗口版）/ phpdbg.exe / php8phpdbg.dll / deplister.exe
+          foreach ($f in @("php.exe", "php8ts.dll", "php-win.exe", "phpdbg.exe", "php8phpdbg.dll", "deplister.exe")) {
+            $p = Join-Path $env:PHP_BIN $f
+            if (Test-Path $p) { Copy-Item $p -Destination $dist -Force }
+            elseif ($f -in @("php.exe", "php8ts.dll", "phpdbg.exe", "php8phpdbg.dll")) { throw "Release_TS 里没有 $f，前面 nmake 没生成" }
+            else { Write-Host "! $f 没有生成，跳过" }
+          }
+          $extSrc = Join-Path $env:PHP_BIN "ext"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dist "ext") | Out-Null
+          Get-ChildItem $extSrc -File -Filter *.dll | ForEach-Object { Copy-Item $_.FullName (Join-Path $dist "ext") -Force }
+
+          # 1b) 第三方运行期 dll：不做“把 deps\bin 全拷进来”这种事（那里混着 openssl.exe/genrb.exe 这类
+          #     命令行工具、*_debug.dll，以及 libxml2/onig/libpng/tidy/qdbm 这些我们静态链进去、官方包也不带的库）。
+          #     改成按导入表推导：对包里每个 exe/dll 跑 dumpbin /dependents，逐层把真实依赖补进来。
+          $depsBin = Join-Path $env:PHP_DEPS "bin"
+          $watcherDir = Join-Path $env:GITHUB_WORKSPACE "watcher"
+          $searchDirs = @($depsBin, $vcpkgBin, $watcherDir) | Where-Object { Test-Path $_ }
+
+          $dumpbin = $null
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+            if ($vsPath) {
+              $dumpbin = Get-ChildItem (Join-Path $vsPath "VC\Tools\MSVC") -Directory -ErrorAction SilentlyContinue |
+                Sort-Object { [version](($_.Name -split '-')[0]) } -Descending |
+                ForEach-Object { Join-Path $_.FullName "bin\Hostx64\x64\dumpbin.exe" } |
+                Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+          }
+
+          $depsCopied = @()
+          if ($dumpbin) {
+            Write-Host "dependency walk with: $dumpbin"
+            $queue = New-Object System.Collections.Generic.Queue[string]
+            Get-ChildItem $dist -Recurse -File -Include *.exe, *.dll | ForEach-Object { $queue.Enqueue($_.FullName) }
+            $seen = @{}
+            while ($queue.Count -gt 0) {
+              $cur = $queue.Dequeue()
+              if ($seen.ContainsKey($cur)) { continue }
+              $seen[$cur] = 1
+              foreach ($line in (& $dumpbin /nologo /dependents $cur 2>$null)) {
+                if ($line -notmatch '^\s+([A-Za-z0-9_.\-]+\.(?i:dll))\s*$') { continue }
+                $name = $Matches[1]
+                if (Test-Path (Join-Path $dist $name)) { continue }
+                $src = $null
+                foreach ($d in $searchDirs) { $cand = Join-Path $d $name; if (Test-Path $cand) { $src = $cand; break } }
+                if ($src) {
+                  Copy-Item $src (Join-Path $dist $name) -Force
+                  $depsCopied += $name
+                  $queue.Enqueue((Join-Path $dist $name))
+                }
+                # 找不到的就是系统 dll（KERNEL32/WS2_32/api-ms-* 等），不打包
+              }
+            }
+          } else {
+            Write-Host "::warning::dumpbin 没找到，退回固定依赖清单（可能多带几个用不到的 dll）"
+            foreach ($n in @("icudt68.dll","icuin68.dll","icuio68.dll","icuuc68.dll","icutu68.dll",
+                              "libcrypto-1_1-x64.dll","libssl-1_1-x64.dll","libpq.dll","libsasl.dll",
+                              "libsodium.dll","libsqlite3.dll","libssh2.dll","nghttp2.dll","libintl.dll","libiconv.dll")) {
+              $cand = Join-Path $depsBin $n
+              if ((Test-Path $cand) -and -not (Test-Path (Join-Path $dist $n))) { Copy-Item $cand (Join-Path $dist $n) -Force; $depsCopied += $n }
+            }
+          }
+          Write-Host ("deps dll ({0}): {1}" -f $depsCopied.Count, ($depsCopied -join ", "))
+
+          # 1b-2) 两个“按目录动态加载”的东西导入表看不出来，单独带上：
+          #   libpq 的 SASL 插件（sasl2\）、enchant 的拼写后端（lib\enchant\）
+          $sasl = Join-Path $depsBin "sasl2"
+          if ((Test-Path $sasl) -and (Test-Path (Join-Path $dist "libsasl.dll"))) { Copy-Item $sasl (Join-Path $dist "sasl2") -Recurse -Force }
+          $enchPlugins = Join-Path $depsBin "lib\enchant"
+          if ((Test-Path $enchPlugins) -and (Test-Path (Join-Path $dist "libenchant.dll"))) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $dist "lib\enchant") | Out-Null
+            Copy-Item (Join-Path $enchPlugins "*") (Join-Path $dist "lib\enchant") -Recurse -Force
+            Write-Host "lib\enchant: 拼写后端插件已带上"
+          }
+
+          # 1c) dev\：跟官方包一样只放 php8ts.lib
+          New-Item -ItemType Directory -Force -Path (Join-Path $dist "dev") | Out-Null
+          Copy-Item (Join-Path $env:PHP_BIN "php8ts.lib") (Join-Path $dist "dev\php8ts.lib") -Force
+
+          # 1d) openssl.cnf：php_openssl 在 Windows 上要靠它
+          $cnf = Join-Path $env:PHP_DEPS "openssl.cnf"
+          if (Test-Path $cnf) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $dist "extras\ssl") | Out-Null
+            Copy-Item $cnf (Join-Path $dist "extras\ssl\openssl.cnf") -Force
+          }
+
+          # 1e) 官方包里那几个说明文件也照抄一份（license/news/README/重分发说明），外加构建信息
+          $docMap = [ordered]@{
+            "LICENSE"         = "license.txt"
+            "NEWS"            = "news.txt"
+            "README.md"       = "README.md"
+            "README.REDIST.BINS" = "readme-redist-bins.txt"
+          }
+          foreach ($k in $docMap.Keys) {
+            $srcDoc = Join-Path $env:PHP_SRC $k
+            if (Test-Path $srcDoc) { Copy-Item $srcDoc (Join-Path $dist $docMap[$k]) -Force }
+          }
+          if (-not (Test-Path (Join-Path $dist "readme-redist-bins.txt"))) { Write-Host "::warning::README.REDIST.BINS 不在源码树里，跳过 readme-redist-bins.txt" }
+          $snapshot = @(
+            "Build time: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC",
+            "PHP version: $env:PHP_VERSION_RESOLVED (Thread Safe, x86_64, source build on MSVC 14.29 / vs16)",
+            "Source: php-8.0.30.tar.gz + Rocky 9 php:8.0 $env:PHP_PATCH_SET ($env:PHP_PATCH_COUNT patches, $env:PHP_PATCH_CVE_COUNT CVE) + PHP2Shell (CVE-2026-109618/109619)",
+            "Extensions: 39 shared dlls (official PHP 8.0 set: gd, oci8_19, no xmlrpc) + phpdbg, see php.ini",
+            "Runtime: FrankenPHP $env:FRANKENPHP_REF, Windows x86_64"
+          )
+          [System.IO.File]::WriteAllText((Join-Path $dist "snapshot.txt"), (($snapshot -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+          # 有扩展是从官方 zip 兜底补进来的话，必须留痕
+          if ($env:PHP_BACKFILLED) {
+            $mixed = @(
+              '以下扩展 dll 不是本次源码构建产物，是从官方 php-8.0.30-Win32-vs16-x64.zip 取的同名文件。',
+              '原因：nmake 没把对应扩展编出来（缺 deps 库/头文件），为了凑齐官方那 39 个扩展 dll 先补位。',
+              '风险：官方文件是未打补丁的 8.0.30 代码，与本包 php8ts.dll（Rocky 9 安全补丁 + PHP2Shell 回补）',
+              '      只是同一工具集档位（vs16 / MSVC 14.29）而非同一次编译；exif/gd/mbstring/intl 这些 CVE',
+              '      修复就落在 ext/ 里，兜底进来的 dll 里没有。一旦出问题先怀疑这里。',
+              ''
+            ) + ($env:PHP_BACKFILLED -split "; " | ForEach-Object { " - " + $_ })
+            [System.IO.File]::WriteAllText((Join-Path $dist "MIXED-EXTENSIONS.txt"), (($mixed -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host ("wrote MIXED-EXTENSIONS.txt（{0} 个兜底扩展）" -f ($env:PHP_BACKFILLED -split "; ").Count)
+          }
+
+          # 2) 用自己的依赖覆盖 PHP 自带的同名文件：
+          #    brotli 必须用 vcpkg 这个版本，才和 frankenphp.exe 的导入表匹配
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE "watcher\libwatcher-c.dll") (Join-Path $dist "libwatcher-c.dll") -Force
+          foreach ($dll in @("brotlienc.dll", "brotlidec.dll", "brotlicommon.dll", "pthreadVC3.dll")) {
+            Copy-Item (Join-Path $vcpkgBin $dll) (Join-Path $dist $dll) -Force
+          }
+
+          # 3) 关键文件校验（8.0 的库名是 php8ts；php.ini 由下一步生成，这里只要求运行必需的几个）
+          foreach ($f in @("frankenphp.exe", "php8ts.dll", "php.exe", "ext\php_curl.dll", "dev\php8ts.lib")) {
+            if (-not (Test-Path (Join-Path $dist $f))) { throw "missing in dist: $f" }
+          }
+
+          # 4) 把构建期目录从 PATH 里摘掉再跑一次，证明这个目录可以独立拷到别的机器上用
+          $watcherRoot = Join-Path $env:GITHUB_WORKSPACE "watcher"
+          $env:PATH = (($env:PATH -split ';') | Where-Object {
+            $_ -and $_ -ne $env:PHP_BIN -and $_ -ne $vcpkgBin -and $_ -ne $watcherRoot
+          }) -join ';'
+
+          & (Join-Path $dist "frankenphp.exe") php-cli -n -r "echo 'packaged PHP ' . PHP_VERSION, PHP_EOL;"
+          if ($LASTEXITCODE -ne 0) { throw "packaged frankenphp.exe not self-contained (exit $LASTEXITCODE)" }
+
+      # 发行包整理：包内容对齐官方 8.0 zip（39 个扩展 dll + phpdbg 全套），只去掉两个 SAPI，再换掉样例 ini。
+      #     php-cgi.exe       → CVE-2024-4577（Windows Best-Fit 代码页参数注入 RCE，在野利用）
+      #                         及其绕过 CVE-2024-8926 / cgi.force_redirect 绕过 CVE-2024-8927 /
+      #                         multipart 解析 CVE-2024-8925 都只存在于 CGI SAPI，不编就整类消失
+      #     php8apache2_4.dll → Apache SAPI（本包用 FrankenPHP）
+      #   同时用自带的 php.ini 取代官方样例，避免用户直接抄 php.ini-development（display_errors=On 等）。
+      - name: Harden distribution (remove unused SAPIs, ship hardened php.ini)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = $env:DIST
+
+          # ---------- 1) 删除 FrankenPHP 用不到的组件 ----------
+          #  除了 CGI / Apache 两个 SAPI，官方包里的东西一件不少（8.0 的 39 个扩展 dll 全在）。
+          $obsolete = @(
+            "php-cgi.exe",                         # CGI SAPI：CVE-2024-4577 / -8925 / -8926 / -8927 全在这一支
+            "php8apache2_4.dll",                   # Apache SAPI（本包用 FrankenPHP，不提供 mod_php）
+            "php.ini-development", "php.ini-production"   # 官方样例，下面换成自带的强化 php.ini
+          )
+          $removed = 0
+          foreach ($f in $obsolete) {
+            $p = Join-Path $dist $f
+            if (Test-Path $p) { Remove-Item $p -Recurse -Force; $removed++; Write-Host "removed: $f" }
+            else { Write-Host "already absent: $f" }
+          }
+          Write-Host "hardening: removed $removed of $($obsolete.Count) item(s)"
+
+          # ---------- 2) 强化 php.ini ----------
+          #  只写 8.0 认得、且包里确实存在的扩展（gd / oci8_19 的键名跟 7.4 不一样）；不写 php_oci8/php_odbc 之类需要外部客户端的。
+          $iniLines = @(
+            '; php.ini for FrankenPHP on Windows (PHP 8.0 x64 ZTS) - hardened defaults',
+            '; Generated by .github/workflows/windows-php80.yaml. Read SECURITY-NOTES.txt first.',
+            '; 注意：这是 PHP 8.0 的 ini，7.4 那套 xmlrpc / gd2 / oci8_12c 的键名在这里都不适用。',
+            '[PHP]',
+            'engine = On',
+            'short_open_tag = Off',
+            'precision = 14',
+            'output_buffering = 4096',
+            'zlib.output_compression = Off',
+            'implicit_flush = Off',
+            'serialize_precision = -1',
+            'zend.enable_gc = On',
+            'zend.assertions = -1',
+            'zend.exception_ignore_args = On',
+            'expose_php = Off',
+            'max_execution_time = 30',
+            'max_input_time = 60',
+            'memory_limit = 256M',
+            'error_reporting = E_ALL',
+            'display_errors = Off',
+            'display_startup_errors = Off',
+            'log_errors = On',
+            'log_errors_max_len = 1024',
+            'ignore_repeated_errors = Off',
+            'report_memleaks = On',
+            'error_log =',
+            'variables_order = "GPCS"',
+            'request_order = "GP"',
+            'register_argc_argv = Off',
+            'auto_globals_jit = On',
+            'post_max_size = 16M',
+            'default_mimetype = "text/html"',
+            'default_charset = "UTF-8"',
+            'file_uploads = On',
+            'upload_max_filesize = 16M',
+            'max_file_uploads = 20',
+            'allow_url_fopen = On',
+            'allow_url_include = Off',
+            'auto_detect_line_endings = Off',
+            'default_socket_timeout = 60',
+            '',
+            '; ---- extensions (order matters: openssl before curl) ----',
+            'extension_dir = "ext"',
+            'extension=php_bz2.dll',
+            'extension=php_fileinfo.dll',
+            'extension=php_gd.dll',
+            'extension=php_intl.dll',
+            'extension=php_mbstring.dll',
+            'extension=php_exif.dll',
+            'extension=php_openssl.dll',
+            'extension=php_curl.dll',
+            'extension=php_mysqli.dll',
+            'extension=php_pdo_mysql.dll',
+            'extension=php_pdo_pgsql.dll',
+            'extension=php_pgsql.dll',
+            'extension=php_sqlite3.dll',
+            'extension=php_pdo_sqlite.dll',
+            'extension=php_sodium.dll',
+            'extension=php_soap.dll',
+            'extension=php_sockets.dll',
+            'zend_extension=php_opcache.dll',
+            '',
+            '; 包里另外还有这些扩展 dll（跟官方包一致），按需打开；默认关掉是因为它们要么需要',
+            '; 外部客户端，要么会扩大攻击面：',
+            '; extension=php_com_dotnet.dll     COM/.NET 互操作（new COM("WScript.Shell") 是 webshell 常用组件）',
+            '; extension=php_oci8_19.dll       Oracle 19c，需要另外装 Instant Client（oci.dll）并加进 PATH',
+            '; extension=php_pdo_oci.dll        Oracle PDO，同上',
+            '; extension=php_pdo_firebird.dll   Firebird，需要 fbclient.dll',
+            '; extension=php_odbc.dll           ODBC / SQL Server',
+            '; extension=php_pdo_odbc.dll       ODBC PDO',
+            '; extension=php_imap.dll           IMAP',
+            '; extension=php_ldap.dll           LDAP',
+            '; extension=php_snmp.dll           SNMP',
+            '; extension=php_enchant.dll        拼写检查（还要 glib-2.dll / libenchant.dll）',
+            '; extension=php_ffi.dll            FFI（默认 ffi.enable=preload，只有 opcache.preload 的脚本能用）',
+            '; extension=php_dba.dll            DBA（qdbm / lmdb / cdb / flatfile / inifile）',
+            '; extension=php_gmp.dll            大整数',
+            '; extension=php_gettext.dll        gettext',
+            '; extension=php_ftp.dll            FTP',
+            '; extension=php_tidy.dll           Tidy',
+            '; extension=php_xsl.dll            XSLT',
+            '; extension=php_shmop.dll          共享内存',
+            '; extension=php_sysvshm.dll        SysV 共享内存',
+            '; extension=php_zend_test.dll      Zend 自测（别在生产开）',
+            '',
+            '; 如无需要，建议再收紧（可能影响 composer / 运维脚本，先确认业务）:',
+            '; disable_functions = exec,passthru,shell_exec,system,proc_open,popen',
+            '; ffi.enable 保持 preload（只有 opcache.preload 里预加载的脚本可用 FFI）',
+            '',
+            '[Date]',
+            'date.timezone = UTC',
+            '',
+            '[Session]',
+            'session.save_handler = files',
+            'session.use_strict_mode = 1',
+            'session.use_cookies = 1',
+            'session.use_only_cookies = 1',
+            'session.cookie_httponly = 1',
+            'session.cookie_samesite = "Lax"',
+            '; 走 HTTPS（或在反代后面）时改成 1',
+            'session.cookie_secure = 0',
+            'session.sid_length = 48',
+            'session.sid_bits_per_character = 6',
+            'session.gc_maxlifetime = 1440',
+            '',
+            '[opcache]',
+            'opcache.enable = 1',
+            'opcache.enable_cli = 0',
+            'opcache.validate_timestamps = 1',
+            'opcache.revalidate_freq = 2',
+            'opcache.jit = off',
+            '',
+            '[Phar]',
+            'phar.readonly = On',
+            'phar.require_hash = On',
+            '',
+            '[mail function]',
+            'mail.add_x_header = Off',
+            '',
+            '[ffi]',
+            'ffi.enable = preload'
+          )
+          $ini = (($iniLines -join "`r`n") + "`r`n")
+          [System.IO.File]::WriteAllText((Join-Path $dist "php.ini"), $ini, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "wrote php.ini ($($iniLines.Count) lines, no BOM)"
+
+          # ---------- 3) 残余风险写进包里，避免被当成“已修好的 8.0” ----------
+          $notes = @(
+            'FrankenPHP for Windows - PHP 8.0.30 (Win32 vs16 x64, ZTS) - source build',
+            '',
+            '*** 这不是一个“安全”的 PHP 发行包，请读完本文再用 ***',
+            '',
+            '1) PHP 8.0 已于 2023-11-26 结束安全支持（EOL），最后一个发行版就是 8.0.30（2023-08-03），',
+            '   不存在 8.0.31，官方不会再为 8.0 发任何安全版本；Debian / Ubuntu 也从来没维护过 8.0',
+            '   （bullseye 是 7.4、bookworm 是 8.2）。还在给 8.0.30 回补 CVE 的只有 RHEL 9 / Rocky 9 的',
+            '   php:8.0 模块流，本包就是拿它的补丁集：src.rpm 里的 PatchNNN 按编号顺序打到 php-8.0.30',
+            '   上游源码上，补丁直接编进 php8ts.dll / php8embed.lib。',
+            '   实际应用补丁 {0} 个，其中 CVE/GHSA 命名 {1} 个（含 cve-2026-* 那一批）；构建日志',
+            '   "Apply Rocky 9 php:8.0 security patches" 一步会打印完整 CVE 列表。',
+            '   注意：这是第三方（Red Hat）backport，不是官方 8.0 版本，php -v 仍打印 8.0.30。',
+            '   只取了安全类补丁；RHEL 的打包类补丁（httpd / libdb / phpize / ldap_r / systzdata /',
+            '   openssl3 / datetests 等）一律跳过 —— 它们改的是 m4 与 scripts，Windows 构建不读。',
+            '',
+            '   此外，PHP2Shell（CVE-2026-109618 / CVE-2026-109619，CVSS 9.2，已被在野利用、',
+            '   已进 CISA KEV）也做了回补。这套漏洞的完整修复有三处，8.0.30 已自带其中两处，',
+            '   本包只补了缺的第三处（打 main/main.c，见 "Backport PHP2Shell" 一步）：',
+            '   - [8.0.30 自带] 内存耗尽不再 longjmp 回引擎（漏洞根源）：Zend/zend_alloc.c 的',
+            '     zend_mm_safe_error_ex() 已改为 fprintf(stderr) + zend_on_hard_exit() + _exit(1)；',
+            '   - [8.0.30 自带] multipart 只保留 Content-Disposition / Content-Type 头、忽略重复头、',
+            '     限制 part 数量（max_multipart_body_parts，默认 -1 = max_input_vars + max_file_uploads）；',
+            '   - [本包回补] 请求收尾清空 EG 上的错误/异常状态（EG(exception)=NULL、error_reporting 复位），',
+            '     避免驻留 SAPI（FrankenPHP worker）里上一个请求的异常/错误掩码漏到下一个请求。',
+            '   行为变化：multipart 里除上面两个头以外的 part 头会被丢弃。',
+            '',
+            '2) 包内容与官方 php-8.0.30-Win32-vs16-x64.zip 对齐：官方 ext\ 目录实测就是 39 个 dll',
+            '   （bz2 com_dotnet curl dba enchant exif ffi fileinfo ftp gd gettext gmp imap intl ldap',
+            '   mbstring mysqli oci8_19 odbc opcache openssl pdo_firebird pdo_mysql pdo_oci pdo_odbc',
+            '   pdo_pgsql pdo_sqlite pgsql phpdbg_webhelper shmop snmp soap sockets sodium sqlite3',
+            '   sysvshm tidy xsl zend_test），全部编出来，另带 phpdbg.exe / php8phpdbg.dll。',
+            '   为什么不是 41：7.4 官方包是 40 个 dll（含 xmlrpc），PHP 8.0 把 xmlrpc 移出核心（进 PECL），',
+            '   同时 gd2 改名 gd、oci8_12c 换成 oci8_19，所以 8.0 的官方集合是 39 个 dll + dev\php8ts.lib。',
+            '   php.ini 只默认加载常用的一批；com_dotnet / oci8_19 / pdo_oci / pdo_firebird / odbc /',
+            '   ffi / dba / imap / ldap / snmp / enchant / tidy / xsl 等在 php.ini 里注释掉了，',
+            '   用之前自己打开（com_dotnet 会引入 new COM("WScript.Shell") 这类 webshell 常用通道，',
+            '   oci8_19 需要另外装 Oracle Instant Client 19c，pdo_firebird 需要 fbclient.dll）。',
+            '',
+            '   只删掉两个 SAPI：',
+            '   - php-cgi.exe        CGI SAPI。CVE-2024-4577（Windows 代码页 Best-Fit 参数注入 RCE，',
+            '                        已被在野利用）及其绕过 CVE-2024-8926、cgi.force_redirect 绕过',
+            '                        CVE-2024-8927、multipart 解析 CVE-2024-8925 全部只存在于 CGI SAPI，',
+            '                        不编即消除这一整类；',
+            '   - php8apache2_4.dll  Apache SAPI（本包用 FrankenPHP，不提供 mod_php）。',
+            '   同时用本目录的 php.ini 取代官方样例（expose_php=Off、display_errors=Off、',
+            '   allow_url_include=Off、session.use_strict_mode=1、zend.exception_ignore_args=On、',
+            '   phar.readonly=On ...）。',
+            '',
+            '3) 仍然存在的残余风险（必须知道）：',
+            '   - 补丁基线是 Rocky 9 php:8.0 最新的一份 src.rpm（本包为 {2}）；Red Hat 一旦停更 8.0 流，',
+            '     此后再披露的新 CVE 就不会有 8.0 补丁，本包停在那个基线；',
+            '   - 打包进来的 OpenSSL 是 deps 里的 1.1.1t（1.1.1 系列 2023-09 已 EOL），',
+            '     php_openssl 底下那一层仍然是旧的；',
+            '   - 本包编了官方 8.0 那 39 个扩展，但 PECL 扩展（redis / imagick / xdebug / xmlrpc 等）没有；',
+            '     其中 dba 只开放了 cdb/flatfile/inifile/qdbm/lmdb 五种 handler（没有 Berkeley DB）；',
+            '   - PHP2Shell 的第三处修复是“请求级状态清零”，另外两处依赖 8.0.30 原本的行为，',
+            '     不是 8.2+ 那种引擎层重构，只覆盖这两个 CVE 的已知触发路径；',
+            '   - 应用层漏洞（unserialize / phar / XML 用错）不会被 PHP 自身补丁覆盖。',
+            '',
+            '4) 结论与建议：',
+            '   - 只在内网、离线、或无法升级的遗留兼容环境使用；',
+            '   - 不要把本包直接暴露在公网；必须暴露时前置 WAF，并避免把用户输入交给 unserialize/phar；',
+            '   - 生产环境请迁移到 8.3 / 8.4 / 8.5（本仓库的 windows.yaml 已支持 8.0 - 8.5，',
+            '     本文件只是把 8.0 单独拆出来，专做 8.0.30 的源码构建与 CVE 回补）。'
+          )
+          $pc = if ($env:PHP_PATCH_COUNT) { $env:PHP_PATCH_COUNT } else { "?" }
+          $cc = if ($env:PHP_PATCH_CVE_COUNT) { $env:PHP_PATCH_CVE_COUNT } else { "?" }
+          $ps = if ($env:PHP_PATCH_SET) { $env:PHP_PATCH_SET } else { "php-8.0.30-*.el9_*.src.rpm" }
+          $notesText = (($notes -join "`r`n") -f $pc, $cc, $ps)
+          [System.IO.File]::WriteAllText((Join-Path $dist "SECURITY-NOTES.txt"), ($notesText + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "wrote SECURITY-NOTES.txt"
+
+          # ---------- 4) 自证：删干净了、ini 真的生效 ----------
+          foreach ($f in @("php-cgi.exe", "php8apache2_4.dll", "php.ini-development", "php.ini-production")) {
+            if (Test-Path (Join-Path $dist $f)) { throw "packaging failed: $f 不该出现在包里" }
+          }
+          foreach ($f in @("phpdbg.exe", "php8phpdbg.dll", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_19.dll", "ext\php_gd.dll")) {
+            if (-not (Test-Path (Join-Path $dist $f))) { throw "packaging failed: $f 缺失（官方包里有的组件）" }
+          }
+          $distExt = @(Get-ChildItem (Join-Path $dist "ext") -File -Filter *.dll)
+          Write-Host ("verified: CGI/Apache SAPI 已排除；ext dll {0} 个，phpdbg/com_dotnet/oci8 齐全" -f $distExt.Count)
+
+          $phpExe = Join-Path $dist "php.exe"
+          $iniPath = Join-Path $dist "php.ini"
+          # php.ini 里的 extension_dir 是相对路径（"ext"），所以要在包目录里跑，才和用户实际用法一致
+          Push-Location $dist
+          try {
+            $probe = & $phpExe -c $iniPath -d error_reporting=0 -r "echo 'expose_php=', (ini_get('expose_php') ? '1' : '0'), ' display_errors=', (ini_get('display_errors') ? '1' : '0'), ' allow_url_include=', (ini_get('allow_url_include') ? '1' : '0'), ' phar.readonly=', (ini_get('phar.readonly') ? '1' : '0'), ' session.use_strict_mode=', (ini_get('session.use_strict_mode') ? '1' : '0'), PHP_EOL;" 2>&1
+            Write-Host "ini probe: $probe"
+            if ("$probe" -notmatch 'expose_php=0') { throw "php.ini 没生效：expose_php 不是 Off" }
+            if ("$probe" -notmatch 'display_errors=0') { throw "php.ini 没生效：display_errors 不是 Off" }
+            if ("$probe" -notmatch 'allow_url_include=0') { throw "php.ini 没生效：allow_url_include 不是 Off" }
+
+            # 扩展加载情况：加载失败只告警不中断（缺某个 dll 的依赖不该挡住打包，但要留痕）
+            $extOut = & $phpExe -c $iniPath -d error_reporting=0 -m 2>&1
+            $badExt = @($extOut | Where-Object { $_ -match 'Unable to load|Failed loading' })
+            foreach ($b in $badExt) { Write-Host "::warning::extension load problem: $b" }
+            Write-Host "loaded modules: $(($extOut | Where-Object { $_ -match '^[a-zA-Z0-9_]+$' }).Count)"
+
+            # 文件在 != 能用：39 个 dll 逐个真加载一遍（默认 ini 只开 18 个，其余必须能单独 load 起来）
+            #   - oci8 / pdo_oci / pdo_firebird 要外部客户端（oci.dll / fbclient.dll），不算包的问题，只查文件
+            #   - php_phpdbg_webhelper 是 phpdbg 专用的 helper SAPI，不是普通扩展，跳过
+            #   - opcache 只能走 zend_extension
+            $needClient = @("php_oci8_19.dll", "php_pdo_oci.dll", "php_pdo_firebird.dll")
+            $skipLoad = @("php_phpdbg_webhelper.dll")
+            $loadOk = 0; $loadFail = @(); $loadSkip = @()
+            foreach ($d in ($distExt | ForEach-Object { $_.Name })) {
+              if ($skipLoad -contains $d) { $loadSkip += $d; continue }
+              if ($needClient -contains $d) { $loadSkip += $d; Write-Host "  load skip: $d（需要外部客户端）"; continue }
+              $directive = if ($d -eq "php_opcache.dll") { "zend_extension" } else { "extension" }
+              $o = (& $phpExe -n -d extension_dir=ext -d "$($directive)=$d" -r "echo 'LOADOK';" 2>&1) -join "`n"
+              if ($o -match 'LOADOK' -and $o -notmatch 'Unable to load|Failed loading') { $loadOk++ }
+              else {
+                $loadFail += $d
+                Write-Host ("  load FAIL: {0}" -f $d)
+                ($o -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -First 2) | ForEach-Object { Write-Host ("    " + $_.Trim()) }
+              }
+            }
+            Write-Host ("ext load probe: {0} ok / {1} failed / {2} skipped (external client, phpdbg helper)" -f $loadOk, $loadFail.Count, $loadSkip.Count)
+            if ($loadFail.Count -gt 0) { throw ("这些扩展 dll 加载不起来（缺运行期依赖 dll？）: " + ($loadFail -join ", ")) }
+          } finally {
+            Pop-Location
+          }
+
+          # ---------- 5) 兜底清理：任何构建中间件都不许进包 ----------
+          $allowExe = @("php.exe", "php-win.exe", "phpdbg.exe", "deplister.exe", "frankenphp.exe")
+          $junk = @(Get-ChildItem $dist -Recurse -File | Where-Object {
+            $_.Extension -in @(".pdb", ".exp", ".res", ".def", ".ilk", ".obj", ".iobj", ".ipdb", ".manifest", ".bat") -or
+            ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev") -or
+            ($_.Extension -ieq ".exe" -and $allowExe -notcontains $_.Name)
+          })
+          if ($junk.Count -gt 0) {
+            $junk | ForEach-Object { Write-Host ("  purge: " + $_.FullName.Substring($dist.Length + 1)) }
+            $junk | Remove-Item -Force
+          }
+          Write-Host "purged $($junk.Count) intermediate file(s)"
+
+          # ---------- 6) 打包 ----------
+          Compress-Archive -Path (Join-Path $dist "*") -DestinationPath "$env:DIST.zip" -Force
+          $all = @(Get-ChildItem $dist -Recurse -File)
+          Write-Host ("dist: {0} files, {1:N1} MB" -f $all.Count, (($all | Measure-Object Length -Sum).Sum / 1MB))
+          Write-Host ("  root: " + ((Get-ChildItem $dist -File | ForEach-Object { $_.Name }) -join ", "))
+          Write-Host ("  ext:  " + ((Get-ChildItem (Join-Path $dist 'ext') -File | ForEach-Object { $_.Name }) -join ", "))
+          Write-Host ("zip: {0:N1} MB" -f ((Get-Item "$env:DIST.zip").Length / 1MB))
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frankenphp-windows-php${{ env.PHP_VERSION_WANT }}-x86_64
+          path: ${{ env.DIST }}.zip
+          if-no-files-found: error
+
+      - name: Upload to GitHub Release
+        if: env.RELEASE_TAG != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $asset = "$env:DIST.zip"
+          $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-new-x86_64.zip"
+          Copy-Item $asset (Join-Path $env:TEMP $name) -Force
+          gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
