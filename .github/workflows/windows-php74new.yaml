@@ -103,7 +103,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r15 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74.yaml rev r16 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -874,10 +874,23 @@ jobs:
           if (-not (Get-Command nmake.exe -ErrorAction SilentlyContinue)) { throw "nmake 不在 PATH，vcvars 没生效" }
           Write-Host "cl: $((Get-Command cl.exe).Source)"
 
-          # configure 还要 sed（PATH_PROG('sed') 是硬性 ERROR），Git for Windows 自带
+          # configure 还要 sed（PATH_PROG('sed') 是硬性 ERROR），Git for Windows 自带。
+          # 注意：只能把 Git 的 usr\bin 追加到 PATH 末尾，绝不能放前面 ——
+          # 那里有个同名 link.exe（MSYS 的 link，用来建硬链接），放前面会让 nmake 的链接步骤
+          # 调错程序，报 "Too many levels of nesting for @resp.txt"。
           $gitUsrBin = "C:\Program Files\Git\usr\bin"
-          if (Test-Path (Join-Path $gitUsrBin "sed.exe")) { $env:PATH = "$gitUsrBin;$env:PATH"; Write-Host "sed: $(Join-Path $gitUsrBin 'sed.exe')" }
-          else { Write-Host "::warning::没找到 Git 的 sed.exe，configure 可能报 'sed is required'" }
+          if (Test-Path (Join-Path $gitUsrBin "sed.exe")) {
+            $env:PATH = "$env:PATH;$gitUsrBin"
+            Write-Host "sed: $(Join-Path $gitUsrBin 'sed.exe')"
+          } else { Write-Host "::warning::没找到 Git 的 sed.exe，configure 可能报 'sed is required'" }
+
+          $linkExe = (Get-Command link.exe -ErrorAction SilentlyContinue).Source
+          $clExe = (Get-Command cl.exe -ErrorAction SilentlyContinue).Source
+          Write-Host "link: $linkExe"
+          Write-Host "cl:   $clExe"
+          if ($linkExe -and $linkExe -like "*\Git\*") {
+            throw "link.exe 解析到了 Git 的 MSYS link（$linkExe），必须让 MSVC 的 link.exe 优先"
+          }
 
           # 把 .y / .re / .l 的时间戳往前拨 5 年：确保 win32 的 Makefile 不会去调 bison
           # 重新生成 zend_language_parser.c 之类的文件（我们没有装 bison/re2c）
