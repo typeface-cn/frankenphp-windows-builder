@@ -111,7 +111,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r2 (PHP 8.1.34 only) - SOURCE BUILD: php-8.1.34 vanilla + Ubuntu 22.04 php8.1 8.1.2-1ubuntu2.29 security set (80 CVE/GHSA patches, 5-way classify: reverse-dryrun / apply / test-only-rejects / coverage>=80% / explicit-skip) + PHP2Shell via CVE-2026-109618_109619.patch (all three hunks, asserted) + http_fopen_wrapper.c whole-file backport from the Ubuntu tree + vs16 deps (packages-8.1-vs16-x64-stable, ICU 70.1) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Git usr-bin appended to PATH) + oci8-19 + 39 official extension dlls (incl. dl_test, NO phpdbg_webhelper) + php8embed.lib at root + frankenphp 8.1 source-compat (4 hunks, <8.2 only) + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows.yaml rev r3 (PHP 8.1.34 only) - SOURCE BUILD: php-8.1.34 vanilla + Ubuntu 22.04 php8.1 8.1.2-1ubuntu2.29 security set (80 CVE/GHSA patches, 5-way classify: reverse-dryrun / apply / test-only-rejects / coverage>=80% / explicit-skip + revert-on-duplicate-static-header) + PHP2Shell via CVE-2026-109618_109619.patch (all three hunks, asserted) + http_fopen_wrapper.c whole-file backport from the Ubuntu tree + vs16 deps (packages-8.1-vs16-x64-stable, ICU 70.1) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Git usr-bin appended to PATH) + oci8-19 + 39 official extension dlls (incl. dl_test, NO phpdbg_webhelper) + php8embed.lib at root + frankenphp 8.1 source-compat (4 hunks, <8.2 only) + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -390,6 +390,69 @@ jobs:
           }
           Write-Host ("already in 8.1.34 upstream: {0} 个" -f $already.Count)
 
+          # 头文件 static 定义计数（守卫用）：只认“打完补丁后多出来的重复”。
+          # zend_multiply.h 的 zend_safe_address、sapi/fpm/fpm/fpm_atomic.h 的 atomic_* 在 vanilla
+          # 8.1.34 里本来就按 32/64 位、按平台各有一份，先记基线才不会误报。
+          function Get-StaticDefCounts {
+            param([string]$Root, [string[]]$RelFiles)
+            $h = @{}
+            foreach ($rel in $RelFiles) {
+              $fp = Join-Path $Root ($rel -replace '/', '\')
+              if (-not (Test-Path $fp)) { continue }
+              foreach ($line in [System.IO.File]::ReadAllLines($fp)) {
+                if ($line -match '^\s*static\s+[^;=]*?\b(\w+)\s*\(') {
+                  $fn = $Matches[1]
+                  if ($line.TrimEnd() -match ';\s*$') { continue }   # 函数指针变量/原型，不算定义
+                  $key = $rel + "|" + $fn
+                  if ($h.ContainsKey($key)) { $h[$key]++ } else { $h[$key] = 1 }
+                }
+              }
+            }
+            return $h
+          }
+
+          # 守卫范围 = 被任一条安全补丁碰过的 .h
+          $hdrFiles = @()
+          foreach ($name in $sec) {
+            $pf = Join-Path $patchDir $secFile[$name]
+            if (-not (Test-Path $pf)) { continue }
+            foreach ($l in [System.IO.File]::ReadAllLines($pf)) {
+              if ($l -match '^\+\+\+ (?:b/|[^/\s]+-\d[\w.]*/)?(.+\.h)$') { $hdrFiles += $Matches[1].Trim() }
+            }
+          }
+          $hdrFiles = @($hdrFiles | Sort-Object -Unique)
+          $dupBase = Get-StaticDefCounts -Root $src -RelFiles $hdrFiles
+
+          # 某个补丁把 .h 里的 static 定义插重了没有（相对基线）
+          function Get-NewDupKeys {
+            param([string]$PatchFile, [string]$Root)
+            $ph = @()
+            foreach ($l in [System.IO.File]::ReadAllLines($PatchFile)) {
+              if ($l -match '^\+\+\+ (?:b/|[^/\s]+-\d[\w.]*/)?(.+\.h)$') { $ph += $Matches[1].Trim() }
+            }
+            if ($ph.Count -eq 0) { return @() }
+            $ph = @($ph | Sort-Object -Unique)
+            $now = Get-StaticDefCounts -Root $Root -RelFiles $ph
+            $out = @()
+            foreach ($k in $now.Keys) {
+              $b = 0
+              if ($dupBase.ContainsKey($k)) { $b = $dupBase[$k] }
+              # 只认“同一函数名在同一个头文件里出现 >=2 次且比基线多”：
+              # 新增一个全新 static helper（1 次、基线 0）不是重复，不能误伤。
+              if (($now[$k] -ge 2) -and ($now[$k] -gt $b)) { $out += $k }
+            }
+            return $out
+          }
+
+          # 把“插重了”的补丁整体回退（部分 hunk 被拒时 -R 也允许失败，只要回退后不再有重复）
+          function Undo-DupPatch {
+            param([string]$PatchFile, [string]$Root)
+            & $patchExe -p1 -R -F3 --no-backup-if-mismatch -d $Root -i $PatchFile *> $null
+            Get-ChildItem $Root -Recurse -Filter *.rej -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            $still = @(Get-NewDupKeys -PatchFile $PatchFile -Root $Root)
+            if ($still.Count -gt 0) { throw ("回退后仍有重复的 static 定义: " + ($still -join ", ")) }
+          }
+
           # ---- 5) 正式打补丁（-F3：允许 3 行上下文偏移，Ubuntu 的补丁是写给 8.1.2 的）----
           $applied = @(); $testOnly = @(); $covOk = @(); $failed = @()
           foreach ($name in $sec) {
@@ -418,8 +481,31 @@ jobs:
             }
             $nonTest = @($fresh | Where-Object { -not (& $isTestRej $_) })
             if ($fresh.Count -gt 0) { $fresh | Remove-Item -Force -ErrorAction SilentlyContinue }
-            if ($rc -eq 0 -and $fresh.Count -eq 0) { $applied += $name; continue }
+            if ($rc -eq 0 -and $fresh.Count -eq 0) {
+              # 打上了，但要确认它不是“把 8.1.34 已经有的代码又插一遍”。patch -N 只在上下文完全同形时
+              # 才认“已应用”；Ubuntu 的补丁是写给 8.1.2 的，-F3 下会对着错位上下文硬插。
+              $dupKeys = @(Get-NewDupKeys -PatchFile $p -Root $src)
+              if ($dupKeys.Count -gt 0) {
+                Undo-DupPatch -PatchFile $p -Root $src
+                $covOk += ("{0} (reverted: 重复插入 8.1.34 自带 {1})" -f $name, ($dupKeys -join ", "))
+                Write-Host ("  revert: {0} 会重复插入 {1}，已回退（8.1.34 已自带该修复）" -f $name, ($dupKeys -join ", "))
+                continue
+              }
+              $applied += $name
+              continue
+            }
             if ($fresh.Count -gt 0 -and $nonTest.Count -eq 0) { $testOnly += $name; continue }
+
+            # 走到这里说明有 hunk 被拒，但被接受的那些照样改了树，所以同样要查重复插入：
+            # CVE-2023-3823 就是这么漏过去的——头文件那一段打进去、reject 全在测试文件里，
+            # 于是被判成 covered 100% 并删掉 .rej，直到编译才发现 php_libxml.h 里有两份定义。
+            $dupKeys = @(Get-NewDupKeys -PatchFile $p -Root $src)
+            if ($dupKeys.Count -gt 0) {
+              Undo-DupPatch -PatchFile $p -Root $src
+              $covOk += ("{0} (reverted: 重复插入 8.1.34 自带 {1})" -f $name, ($dupKeys -join ", "))
+              Write-Host ("  revert: {0} 部分 hunk 重复插入 {1}，已整体回退（8.1.34 已自带该修复）" -f $name, ($dupKeys -join ", "))
+              continue
+            }
 
             $cov = Get-PatchCoverage -PatchFile $p -Root $src
             if ($null -ne $cov -and $cov -ge 0.8) {
@@ -467,6 +553,21 @@ jobs:
             Write-Host ("  ok: http_fopen_wrapper.c 含 {0}" -f $m)
           }
           Write-Host ("http_fopen_wrapper.c: {0} 行（Ubuntu 回补版），覆盖 CVE-2025-1217/1734/1735/1736/1861 + CVE-2026-91766/93682" -f (Get-Content $swapDst).Count)
+
+          # ---- 6b) 守卫：补丁碰过的头文件里不许“新增”重复的 static 函数定义 ----
+          # patch -F3 对着错位的上下文也能“成功”插入，结果 8.1.34 已有的 static inline 被插了第二份，
+          # 一直到编译才报 C2084（already has a body），一个文件要白等十分钟。这里提前拦住。
+          $dupNow = Get-StaticDefCounts -Root $src -RelFiles $hdrFiles
+          $dupReport = @()
+          foreach ($k in $dupNow.Keys) {
+            $base = 0
+            if ($dupBase.ContainsKey($k)) { $base = $dupBase[$k] }
+            if (($dupNow[$k] -ge 2) -and ($dupNow[$k] -gt $base)) { $dupReport += ("{0} (x{1}, baseline {2})" -f $k, $dupNow[$k], $base) }
+          }
+          if ($dupReport.Count -gt 0) {
+            throw ("头文件里新增了重复的 static 定义（补丁把 8.1.34 已有的代码又插了一遍）: " + ($dupReport -join " | "))
+          }
+          Write-Host ("hdr guard: {0} 个被补丁碰过的头文件，重复 static 定义数无新增" -f $hdrFiles.Count)
 
           # ---- 7) 清点：80 个补丁必须全部有交代 ----
           $accounted = $applied.Count + $already.Count + $testOnly.Count + $covOk.Count + $skip.Count
