@@ -76,7 +76,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r1 - PHP 7.4 only: archives+vc15 download, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), php74 compat header (zend_result / hash_release / ZVAL_STRINGL_FAST / RETURN_THROWS / Z_PARAM_*_OR_NULL), arginfo 7.4 rewrite"
+          Write-Host "windows-php74.yaml rev r3 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts (getenv/log_message/interned), php74 compat header (zend_result / hash_release / ZVAL_STRINGL_FAST / RETURN_THROWS / Z_PARAM_*_OR_NULL), arginfo 7.4 rewrite"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -250,9 +250,28 @@ jobs:
             Write-Host "zend_portability.h 的 ZEND_FASTCALL 无需补丁"
           }
 
+          # ---------- (3) zend_types.h：补 <stdbool.h> ----------
+          #      8.0 的 zend_types.h 里自带 `#include <stdbool.h>`，7.4 没有；而 frankenphp 从 frankenphp.h 开始就大量用 bool，
+          #      不补就是一片 "unknown type name 'bool'"。插在 #include "zend_long.h" 之后，与 8.0 的位置一致。
+          $zt = Join-Path $env:PHP_DEVEL "include\Zend\zend_types.h"
+          if (-not (Test-Path $zt)) { throw "not found: $zt" }
+          $ztt = [System.IO.File]::ReadAllText($zt)
+          if ($ztt -match 'stdbool') {
+            Write-Host "zend_types.h 已包含 stdbool.h（PHP $ver），跳过"
+          } else {
+            $oldLong = '#include "zend_long.h"'
+            if (-not $ztt.Contains($oldLong)) { throw "anchor not found in zend_types.h: zend_long.h include" }
+            $znl = if ($ztt.Contains("`r`n")) { "`r`n" } else { "`n" }
+            $newLong = $oldLong + $znl + '#include <stdbool.h> /* patched: PHP 8.0 起才自带，frankenphp 大量用 bool */'
+            [System.IO.File]::WriteAllText($zt, $ztt.Replace($oldLong, $newLong))
+            Write-Host "patched zend_types.h: +<stdbool.h>"
+          }
+
           # 自证：把关键行打进日志，方便确认补丁真的写进去了
           Select-String -Path $p -Pattern 'define ZEND_FASTCALL|include <intrin.h>|patched: clang' |
             ForEach-Object { Write-Host ("  zend_portability.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $zt -Pattern 'stdbool' |
+            ForEach-Object { Write-Host ("  zend_types.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
       # PHP 7.4 兼容：frankenphp v1.14.x 的 C 层只覆盖 8.2+，降到 7.4 差的东西比 8.0 还多一层，
       # 这里一次性补齐（本工作流只编 7.4，所以不打 PHP_VERSION_ID 分支，直接按 7.4 写死）。
@@ -321,7 +340,7 @@ jobs:
             '#define Z_PARAM_STR_OR_NULL(dest) Z_PARAM_STR_EX(dest, 1, 0)',
             '#endif',
             '#ifndef Z_PARAM_LONG_OR_NULL',
-            '#define Z_PARAM_LONG_OR_NULL(dest, is_null) Z_PARAM_LONG_EX(dest, is_null, 0, 0)',
+            '#define Z_PARAM_LONG_OR_NULL(dest, is_null) Z_PARAM_LONG_EX(dest, is_null, 1, 0)',
             '#endif',
             '',
             '/* (7) TSRMLS 的 main cache 宏是 8.1 才有的；php7embed.lib 已经定义了 _tsrm_ls_cache，',
@@ -398,9 +417,22 @@ jobs:
                old = (@('    zend_interned_strings_set_request_storage_handlers(',
                         '        zend_new_interned_string, frankenphp_init_interned,',
                         '        zend_string_init_existing_interned);') -join $nl);
-               new = (@('    /* 7.4 的 setter 只有 2 个参数 */',
+               new = (@('    /* 7.4 的 setter 只有 2 个参数；且它的回调类型第 3 参是 int 而不是 bool，必须显式转换 */',
                         '    zend_interned_strings_set_request_storage_handlers(',
-                        '        zend_new_interned_string, frankenphp_init_interned);') -join $nl) },
+                        '        zend_new_interned_string,',
+                        '        (zend_string_init_interned_func_t)frankenphp_init_interned);') -join $nl) },
+            @{ what = 'init-interned-compare';
+               old = (@('      zend_string_init_interned != frankenphp_init_interned) {') -join $nl);
+               new = (@('      zend_string_init_interned !=',
+                        '          (zend_string_init_interned_func_t)frankenphp_init_interned) {') -join $nl) },
+            @{ what = 'sapi-getenv';
+               old = (@('    frankenphp_getenv,') -join $nl);
+               new = (@('    /* 7.4 的字段签名是 char *(*)(char *, size_t)，少了 const，函数指针类型不兼容（clang 16+ 直接报错） */',
+                        '    (char *(*)(char *, size_t))frankenphp_getenv,') -join $nl) },
+            @{ what = 'sapi-log_message';
+               old = (@('    frankenphp_log_message,') -join $nl);
+               new = (@('    /* 同上：7.4 的字段是 void (*)(char *, int) */',
+                        '    (void (*)(char *, int))frankenphp_log_message,') -join $nl) },
             @{ what = 'zend_stream_open';
                old = (@('  zend_result result = zend_stream_open(file_handle);') -join $nl);
                new = (@('  /* 7.4 的 zend_stream_open 是 2 参，且 zend_file_handle.filename 还是 const char *',
@@ -437,7 +469,8 @@ jobs:
             if (-not $ht.Contains($p.old)) { throw ("anchor not found in frankenphp.h: " + $p.what) }
             $ht = $ht.Replace($p.old, $p.new)
           }
-          if (-not $ht.Contains('ZEND_HASH_MAP_FOREACH_PTR')) { throw "ZEND_HASH_MAP_FOREACH_PTR 未出现，frankenphp.h 结构与预期不符" }
+          # 注意：ZEND_HASH_MAP_FOREACH_PTR 是在 frankenphp.c 里用的（不是 .h），这里用 .c 的内容判断是否真的需要尾部 shim
+          if (-not $ct.Contains('ZEND_HASH_MAP_FOREACH_PTR')) { throw "frankenphp.c 里没有 ZEND_HASH_MAP_FOREACH_PTR，源码结构与预期不符" }
           $tail = @(
             '',
             '/* ---- CI: PHP 7.4 兼容（由 windows-php74.yaml 追加） ---- */',
