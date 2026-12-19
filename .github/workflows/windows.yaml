@@ -10,10 +10,18 @@
 #      + devel pack（头文件），静态链接进 frankenphp.exe
 #   3. brotli / pthreads 通过 vcpkg 提供，watcher（热重载）用官方编译好的 msvc 包
 #
-# 版本差异提醒：
-#   * PHP 8.3 的 devel pack 是 vs16（VS2019）构建，8.4/8.5 是 vs17；脚本按页面上的实际文件名匹配，无需改。
-#   * PHP 8.3 的 Zend/zend_call_stack.h 用了 _AddressOfReturnAddress() 却没有 include <intrin.h>
-#     （PHP 8.4 才补上），MSVC 靠隐式声明能编过，clang 会直接报错，故对 < 8.4 预置 intrin.h。
+# 版本差异提醒（都已在下面各步骤里处理，不需要改）：
+#   * PHP 8.3 的 devel pack 是 vs16（VS2019）构建，8.4/8.5 是 vs17；脚本按页面上的实际文件名匹配。
+#   * PHP 8.3 头文件对 clang 是“故意排除”的：Zend/zend_portability.h 里写的是
+#         #if defined(ZEND_WIN32) && !defined(__clang__)
+#         #include <intrin.h>
+#         #endif
+#     也就是用 clang 编译时压根不引入 intrin.h；而 Zend/zend_call_stack.h 又直接调用
+#     MSVC 内建函数 _AddressOfReturnAddress()。MSVC 允许隐式声明所以官方 CI 没事，
+#     clang（默认 C17）会直接报 implicit-function-declaration 而终止。
+#     PHP 8.4 起该文件自己带了 #ifdef _MSC_VER / #include <intrin.h>，所以 8.4/8.5 正常。
+#     本工作流用 “Patch PHP headers for clang” 一步，按上游 8.4 的写法把 include 补进
+#     zend_call_stack.h（只影响本地解包出来的 devel pack，不改 frankenphp 源码）。
 
 name: Build FrankenPHP for Windows
 
@@ -63,6 +71,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      # 版本标记：日志里出现这一行，才说明跑的是这份文件（排查“改了没生效”用）
+      - name: Workflow revision
+        shell: pwsh
+        run: |
+          Write-Host "windows.yaml rev r3 - includes PHP 8.3 clang/intrin.h fix (step: Patch PHP headers for clang)"
+
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
         with:
@@ -190,6 +204,48 @@ jobs:
           "PHP_DEVEL=$phpDevel" >> $env:GITHUB_ENV
           "PHP_VERSION_RESOLVED=$ver" >> $env:GITHUB_ENV
 
+      # PHP 8.3 的 Zend/zend_call_stack.h 在 ZEND_WIN32 下直接调用 MSVC 内建函数 _AddressOfReturnAddress()，
+      # 而 Zend/zend_portability.h 里写的是 `#if defined(ZEND_WIN32) && !defined(__clang__) #include <intrin.h>`，
+      # 也就是 clang 编译时根本不引入 intrin.h → 函数没有声明 → clang（默认 C17）直接报错：
+      #   error: call to undeclared library function '_AddressOfReturnAddress'
+      # MSVC 允许隐式函数声明，所以官方 CI 一直没暴露这个问题；PHP 8.4 起头文件自带 include，故 8.4/8.5 正常。
+      # 这里按上游 8.4 的写法给本地解包出来的 devel pack 补上 include（不改 frankenphp 源码）。
+      - name: Patch PHP headers for clang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = [version]$env:PHP_VERSION_RESOLVED
+          $h = Join-Path $env:PHP_DEVEL "include\Zend\zend_call_stack.h"
+          if (-not (Test-Path $h)) { throw "not found: $h" }
+
+          $text = [System.IO.File]::ReadAllText($h)
+          if ($text -match '<intrin\.h>') {
+            Write-Host "zend_call_stack.h 已包含 intrin.h（PHP $ver），跳过补丁"
+          } elseif ($ver -lt [version]"8.4.0") {
+            $lines = @([System.IO.File]::ReadAllLines($h))
+            $anchor = $lines | Where-Object { $_ -match '^\s*#\s*include\s+"zend_portability\.h"' } | Select-Object -First 1
+            if (-not $anchor) { throw "anchor (include ""zend_portability.h"") not found in $h" }
+
+            $block = @(
+              '#if defined(_MSC_VER)',
+              '# include <intrin.h> /* patched: PHP 8.3 缺此 include，clang 下 _AddressOfReturnAddress 无声明 */',
+              '#endif'
+            )
+            $out = New-Object System.Collections.Generic.List[string]
+            foreach ($l in $lines) {
+              $out.Add($l)
+              if ($l -eq $anchor) { foreach ($b in $block) { $out.Add($b) } }
+            }
+            [System.IO.File]::WriteAllText($h, (($out -join "`r`n") + "`r`n"))
+            Write-Host "patched $h (+3 lines)"
+          } else {
+            Write-Host "PHP $ver >= 8.4，头文件自带 intrin.h，跳过补丁"
+          }
+
+          # 自证：把关键行打进日志，方便确认补丁真的写进去了
+          Select-String -Path $h -Pattern 'intrin\.h|_AddressOfReturnAddress' |
+            ForEach-Object { Write-Host ("  zend_call_stack.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+
       # 新版 VS 的 php8embed.lib 里，sapi\cli 的目标文件是 LTCG(/GL) 位码，
       # lld-link 无法消费，且其归档索引会抢走 printf 等 CRT 符号，必须先删掉（8.3 的包里通常没有这些成员）
       - name: Strip LTCG CLI objects from php8embed.lib
@@ -273,23 +329,16 @@ jobs:
 
           # === PHP 8.3 专属修正 ===
           # Zend/zend_call_stack.h 在 ZEND_WIN32 下直接调用 _AddressOfReturnAddress()（MSVC 内建函数），
-          # 但该文件顶部没有 #include <intrin.h>（PHP 8.4 才补上 #ifdef _MSC_VER / include <intrin.h>）。
-          # MSVC 允许隐式函数声明，所以官方 CI 能编过；clang 默认 C17 会直接报：
+          # 但 PHP 8.3 的 zend_portability.h 只在“非 clang”时才 include <intrin.h>，
+          # 所以 clang 编译时该函数没有任何声明，默认 C17 下直接报错：
           #   error: call to undeclared library function '_AddressOfReturnAddress'
-          # 用 -include 把 intrin.h 预置进每个 C 编译单元，既修 8.3，也顺带覆盖 8.3 头文件里
-          # 其它可能出现的 MSVC 内建函数（clang 的 intrin.h 只在 _MSC_VER 下生效，
-          # 而 clang 以 MSVC 目标编译时正好定义了 _MSC_VER，所以这里能命中）。
-          $hostInclude = ""
-          if (([version]$env:PHP_VERSION_RESOLVED) -lt ([version]"8.4.0")) {
-            $hostInclude = " -include intrin.h"
-            Write-Host "PHP $env:PHP_VERSION_RESOLVED < 8.4: prepend '-include intrin.h' for CGO_CFLAGS"
-          }
-
+          # 上游 PHP 8.4 的修法就是让 zend_call_stack.h 自己 include <intrin.h>；
+          # 这里用 “Patch PHP headers for clang” 步骤对本地 devel pack 做了同样的补丁。
+          # （不在这里用 -include 硬塞，避免把 PHP 有意对 clang 屏蔽的头文件强拉进来。）
           $ver = "${{ steps.version.outputs.version }}"
           $cflags = "-DFRANKENPHP_VERSION=$ver -I$vcpkgRoot\include -I$watcherRoot " +
                     "-I$env:PHP_DEVEL\include -I$env:PHP_DEVEL\include\main " +
-                    "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext" +
-                    $hostInclude
+                    "-I$env:PHP_DEVEL\include\TSRM -I$env:PHP_DEVEL\include\Zend -I$env:PHP_DEVEL\include\ext"
           "CGO_CFLAGS=$cflags" >> $env:GITHUB_ENV
           Write-Host "CGO_CFLAGS=$cflags"
 
