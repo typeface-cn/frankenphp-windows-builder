@@ -1,10 +1,10 @@
 # 专门编译「PHP 7.4 + FrankenPHP」Windows x64 的独立工作流（与编 8.x 的那份 windows.yaml 互不影响）
 #
-# 用法：放到仓库的 .github/workflows/windows-php74.yaml，手动 Run workflow（php_version 默认 7.4.33），
-#       或推送 v*.*.* tag。产物：frankenphp.exe（静态链接 php7ts.lib / php7embed.lib）+ 一份 PHP 7.4 发行目录。
+# 用法：放到仓库的 .github/workflows/windows-php74new.yaml（与只搬官方 zip 的 windows-php74.yaml 互不影响），
+#       手动 Run workflow（只支持 php_version=7.4.33），或推送 v*.*.* tag。产物：frankenphp.exe（静态链接 php7ts.lib / php7embed.lib）+ 一份 PHP 7.4 发行目录。
 #
 # r7 起是【源码构建】：不再下载官方 php-7.4.33-Win32-vc15-x64.zip，而是
-#   1) 拉 php-7.4.33 源码（php.net 的 distributios tarball）
+#   1) 拉 php-7.4.33 源码（php.net 的 distributions tarball）
 #   2) 打 Debian bullseye LTS 的 7.4.33-1+deb11u12 安全补丁（115 个里跳过 1 个与下面重复的，实打 114 个）
 #   2b) 补 PHP2Shell（CVE-2026-109618/109619）：Debian 没给 7.4 回补，用 PHP 官方 EOL 分支的最小源码回补
 #   3) 下载 php-sdk 的 vc15 x64 构建依赖（36 个包，解压成 deps\{include,lib,bin}）
@@ -43,11 +43,12 @@
 #   * CGI 专属的 CVE-2024-4577/-8925/-8926/-8927 不在补丁里（我们根本不发布 php-cgi.exe）；
 #   * 仍然存在的残余风险（OpenSSL 1.1.1s、未编入的扩展、2026-08 之后的新 CVE）写进包内 SECURITY-NOTES.txt；
 #   * 发行包 = 官方 40 个扩展 + phpdbg 全套 + 强化 php.ini；只不编 php-cgi.exe（CVE-2024-4577 那一类）和 Apache SAPI。
-#   * 发行包内容对齐官方 zip：只放 php.exe/php7ts.dll/ext\*.dll/frankenphp.exe/dev\php7ts.lib/说明文件，
+#   * 发行包内容对齐官方 zip：只放 php.exe/php7ts.dll/php-win.exe/phpdbg.exe/php7phpdbg.dll/php7embed.lib/ext\*.dll/
+#     frankenphp.exe/dev\php7ts.lib/说明文件，
 #     第三方 dll 由 dumpbin 导入表推导（不整目录搬运 deps\bin，因此没有 pdb/exp/res/def、命令行工具、
 #     以及静态链进 php7ts.dll 的 libxml2/onig/libpng/tidy/qdbm 之类多余 dll）。
 
-name: Build FrankenPHP for Windows (PHP 7.4new)
+name: Build FrankenPHP for Windows (PHP 7.4, source build)
 
 on:
   workflow_dispatch:
@@ -57,7 +58,7 @@ on:
         type: string
         default: "v1.14.2"
       php_version:
-        description: "PHP 7.4 for Windows 完整版本号，如 7.4.33；latest 表示最新 7.4.x"
+        description: "固定 7.4.33（本工作流的源码与 Debian 补丁基线写死为 7.4.33，其它值会直接报错）"
         type: string
         default: "7.4.33"
       release_tag:
@@ -110,7 +111,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r22 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74new.yaml rev r23 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -181,6 +182,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          # 源码 URL、Debian 补丁基线都是按 7.4.33 写死的；php_version 传别的值只会让产物名字对不上，
+          # 直接在这里拦住，避免产出一个“标着 7.4.20 实际是 7.4.33”的包。
+          if ($env:PHP_VERSION_WANT -ne "7.4.33") {
+            throw "windows-php74new.yaml 只支持 php_version=7.4.33（源码与 Debian 补丁基线固定），收到：$env:PHP_VERSION_WANT"
+          }
           $work = Join-Path $env:GITHUB_WORKSPACE "phpbuild"
           New-Item -ItemType Directory -Force -Path $work | Out-Null
           $tgz = Join-Path $env:TEMP "php-7.4.33.tar.gz"
@@ -277,7 +283,7 @@ jobs:
             ForEach-Object { Write-Host $_.Line.Trim() }
 
       # Debian bullseye 把 7.4.33 一直维护到 2026 年（最后一版 7.4.33-1+deb11u12），补丁正是针对
-      # 这份 7.4.33 源码做的 —— 本地实测 115/115 全都能打上（其中 0056 与 PHP2Shell 回补重复，跳过）。
+      # 这份 7.4.33 源码做的 —— 本地实测 115 条里跳过 1 条（0056），其余 114 条全部干净打上。
       # 里面既有 CVE/GHSA 修复，也有 Debian 打包相关的（libtool / phpize / fpm man page），
       # 后者在 Windows 构建里不参与编译，一起打不影响，省得维护白名单。
       - name: Apply Debian 7.4.33 security patches
@@ -715,7 +721,7 @@ jobs:
           if (-not $ct.Contains('ZEND_HASH_MAP_FOREACH_PTR')) { throw "frankenphp.c 里没有 ZEND_HASH_MAP_FOREACH_PTR，源码结构与预期不符" }
           $tail = @(
             '',
-            '/* ---- CI: PHP 7.4 兼容（由 windows-php74.yaml 追加） ---- */',
+            '/* ---- CI: PHP 7.4 兼容（由 windows-php74new.yaml 追加） ---- */',
             '#if PHP_VERSION_ID < 80200',
             '#include <Zend/zend_hash.h>',
             '/* 8.2 才有的宏：7.4/8.0/8.1 用 ZEND_HASH_FOREACH_PTR（packed 数组仍是 Bucket 数组，语义一致） */',
@@ -1022,7 +1028,7 @@ jobs:
             $cfgArgs = @(
               # SAPI：CLI + embed（FrankenPHP 用）+ phpdbg（官方包带 phpdbg.exe / php7phpdbg.dll /
               #       ext\php_phpdbg_webhelper.dll）；CGI、Apache 两支不编（CVE-2024-4577 那一类只在 CGI）
-              "--enable-cli", "--enable-embed", "--enable-zts", "--disable-cgi",
+              "--enable-cli", "--enable-cli-win32", "--enable-embed", "--enable-zts", "--disable-cgi",
               "--enable-phpdbg", "--enable-phpdbgs", "--enable-phpdbg-webhelper=shared",
               # 核心 / 语言层
               "--enable-pdo", "--enable-mbstring=shared", "--enable-mbregex", "--enable-zip",
@@ -1117,7 +1123,9 @@ jobs:
           }
           $extra = @($extDlls | Where-Object { $want40 -notcontains $_.Name })
           if ($extra.Count -gt 0) { Write-Host ("额外编出的扩展（官方包里没有，也一并带上）: " + (($extra | ForEach-Object { $_.Name }) -join ", ")) }
-          foreach ($want in @("php_curl.dll", "php_openssl.dll", "php_mbstring.dll", "php_gd2.dll", "php_intl.dll", "php_opcache.dll")) {          }
+          foreach ($want in @("php_curl.dll", "php_openssl.dll", "php_mbstring.dll", "php_gd2.dll", "php_intl.dll", "php_opcache.dll", "php_oci8_12c.dll")) {
+            if (-not (Test-Path (Join-Path $extDir $want))) { Write-Host "::warning::关键扩展没编出来: $want" }
+          }
 
           "PHP_BIN=$out" >> $env:GITHUB_ENV
 
@@ -1126,6 +1134,15 @@ jobs:
           & (Join-Path $out "php.exe") -n -v
           if ($LASTEXITCODE -ne 0) { throw "自家编的 php.exe 跑不起来" }
           & (Join-Path $out "php.exe") -n -r "echo 'patched PHP ', PHP_VERSION, ' OK', PHP_EOL;"
+
+          # 注意：php-win.exe 不是 nmake 的独立目标 —— 它是 SAPI("cli_win32") 的产物，
+          # 只有 configure 时带 --enable-cli-win32 才会随 all 一起编出来（上面已经打开）。
+          if (Test-Path (Join-Path $out "php-win.exe")) { Write-Host "php-win.exe: 已随 all 编出" }
+          else { Write-Host "::warning::php-win.exe 没编出来（--enable-cli-win32 没生效？）" }
+
+          # cmd /c 的失败退出码会留在 $LASTEXITCODE，GitHub 的 pwsh 包装结尾是 exit $LASTEXITCODE，
+          # 不归零就会把一步本来成功的构建判成失败
+          $global:LASTEXITCODE = 0
 
       # 兜底：nmake 没编出来的扩展，从官方 php-7.4.33-Win32-vc15-x64.zip 里取同名 dll 直接补上。
       # 只补缺的那几个、绝不整批替换 —— 官方 dll 是未打补丁的 7.4.33 代码（exif/gd/mbstring/intl 这些
@@ -1149,7 +1166,10 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $tree -Force
 
           $env:PATH = (Join-Path $env:PHP_DEPS "bin") + ";" + $phpBin + ";" + $env:PATH
-          # php_xxx.dll -> 扩展名（oci8_12c 注册的名字是 oci8；phpdbg_webhelper 由 phpdbg 自己加载，不做测试）
+          # php_xxx.dll -> 扩展名。注意：PHP 加载时只按文件名拼 php_<name>.dll，不校验模块注册名，
+          # 所以 oci8 的 dll 必须用它自己的文件名（extension=oci8_12c -> php_oci8_12c.dll），
+          # 不能改成 extension=oci8（那会去找并不存在的 php_oci8.dll，必然报加载失败）。
+          # phpdbg_webhelper 由 phpdbg 自己加载，不做测试。
           $report = @()
           foreach ($dll in $missing) {
             $srcDll = Get-ChildItem $tree -Recurse -Filter $dll -File | Select-Object -First 1
@@ -1157,7 +1177,6 @@ jobs:
             Copy-Item $srcDll.FullName (Join-Path $extDir $dll) -Force
             $base = [IO.Path]::GetFileNameWithoutExtension($dll)
             $name = if ($base.StartsWith("php_")) { $base.Substring(4) } else { $base }
-            if ($name -eq "oci8_12c") { $name = "oci8" }
             $dirKey = if ($name -eq "opcache") { "zend_extension" } else { "extension" }   # opcache 是 zend 扩展
             if ($name -eq "phpdbg_webhelper") {
               Write-Host "  $dll: 跳过加载测试（只由 phpdbg.exe 使用）"
@@ -1390,9 +1409,13 @@ jobs:
             Write-Host "lib\enchant: 拼写后端插件已带上"
           }
 
-          # 1c) dev\：跟官方包一样只放 php7ts.lib
+          # 1c) 导入库：跟官方 7.4 包一样 —— 根目录 php7embed.lib（embed SAPI 的导入库，
+          #     FrankenPHP 链接用的就是这两个）+ dev\php7ts.lib
           New-Item -ItemType Directory -Force -Path (Join-Path $dist "dev") | Out-Null
           Copy-Item (Join-Path $env:PHP_BIN "php7ts.lib") (Join-Path $dist "dev\php7ts.lib") -Force
+          if (Test-Path (Join-Path $env:PHP_BIN "php7embed.lib")) {
+            Copy-Item (Join-Path $env:PHP_BIN "php7embed.lib") (Join-Path $dist "php7embed.lib") -Force
+          } else { throw "php7embed.lib 不在 PHP_BIN（官方 7.4 包的根目录里有这个文件）" }
 
           # 1d) openssl.cnf：php_openssl 在 Windows 上要靠它
           $cnf = Join-Path $env:PHP_DEPS "openssl.cnf"
@@ -1417,7 +1440,7 @@ jobs:
             "Build time: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC",
             "PHP version: $env:PHP_VERSION_RESOLVED (Thread Safe, x86_64)",
             "Source: php-7.4.33.tar.gz + Debian 7.4.33-1+deb11u12 ($env:PHP_PATCH_COUNT patches, $env:PHP_PATCH_CVE_COUNT CVE) + PHP2Shell $env:PHP_P2S_COMMIT",
-            "Extensions: 40 shared dlls (official 7.4 set) + opcache, see php.ini",
+            "Extensions: 40 shared dlls (official 7.4 set, incl. opcache), php7embed.lib at root, see php.ini",
             "Runtime: FrankenPHP $env:FRANKENPHP_REF, Windows x86_64"
           )
           [System.IO.File]::WriteAllText((Join-Path $dist "snapshot.txt"), (($snapshot -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
@@ -1444,7 +1467,7 @@ jobs:
           }
 
           # 3) 关键文件校验（7.4 的库名是 php7ts；php.ini 由下一步生成，这里只要求运行必需的几个）
-          foreach ($f in @("frankenphp.exe", "php7ts.dll", "php.exe", "ext\php_curl.dll", "dev\php7ts.lib")) {
+          foreach ($f in @("frankenphp.exe", "php7ts.dll", "php.exe", "php7embed.lib", "ext\php_curl.dll", "dev\php7ts.lib")) {
             if (-not (Test-Path (Join-Path $dist $f))) { throw "missing in dist: $f" }
           }
 
@@ -1488,7 +1511,7 @@ jobs:
           #  只写 7.4 认得、且包里确实存在的扩展；不写 php_oci8/php_odbc 之类需要外部客户端的。
           $iniLines = @(
             '; php.ini for FrankenPHP on Windows (PHP 7.4 x64 ZTS) - hardened defaults',
-            '; Generated by .github/workflows/windows-php74.yaml. Read SECURITY-NOTES.txt first.',
+            '; Generated by .github/workflows/windows-php74new.yaml. Read SECURITY-NOTES.txt first.',
             '[PHP]',
             'engine = On',
             'short_open_tag = Off',
@@ -1641,13 +1664,14 @@ jobs:
             '   curl dba enchant exif ffi fileinfo ftp gd2 gettext gmp imap intl ldap mbstring mysqli',
             '   oci8_12c odbc opcache openssl pdo_firebird pdo_mysql pdo_oci pdo_odbc pdo_pgsql',
             '   pdo_sqlite pgsql phpdbg_webhelper shmop snmp soap sockets sodium sqlite3 sysvshm tidy',
-            '   xmlrpc xsl zend_test）全部编出来，另带 phpdbg.exe / php7phpdbg.dll。',
+            '   xmlrpc xsl zend_test）全部编出来，另带 php.exe / php-win.exe / phpdbg.exe / php7phpdbg.dll，',
+            '   以及根目录的 php7embed.lib 与 dev\php7ts.lib（与官方 zip 的两个导入库位置一致）。',
             '   php.ini 只默认加载常用的一批；com_dotnet / oci8 / pdo_oci / pdo_firebird / odbc /',
             '   ffi / dba / imap / ldap / snmp / enchant / tidy / xsl / xmlrpc 等在 php.ini 里注释掉了，',
             '   用之前自己打开（com_dotnet 会引入 new COM("WScript.Shell") 这类 webshell 常用通道，',
             '   oci8 需要另外装 Oracle Instant Client，pdo_firebird 需要 fbclient.dll）。',
             '',
-            '   只删掉两个 SAPI：',
+            '   不编也不发布两个 SAPI（configure 里 --disable-cgi，也不编 Apache SAPI）：',
             '   - php-cgi.exe        CGI SAPI。CVE-2024-4577（Windows 代码页 Best-Fit 参数注入 RCE，',
             '                        已被在野利用）及其绕过 CVE-2024-8926、cgi.force_redirect 绕过',
             '                        CVE-2024-8927、multipart 解析 CVE-2024-8925 全部只存在于 CGI SAPI，',
@@ -1684,7 +1708,7 @@ jobs:
           foreach ($f in @("php-cgi.exe", "php7apache2_4.dll", "php.ini-development", "php.ini-production")) {
             if (Test-Path (Join-Path $dist $f)) { throw "packaging failed: $f 不该出现在包里" }
           }
-          foreach ($f in @("phpdbg.exe", "php7phpdbg.dll", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_12c.dll")) {
+          foreach ($f in @("phpdbg.exe", "php7phpdbg.dll", "php7embed.lib", "dev\php7ts.lib", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_12c.dll")) {
             if (-not (Test-Path (Join-Path $dist $f))) { throw "packaging failed: $f 缺失（官方包里有的组件）" }
           }
           $distExt = @(Get-ChildItem (Join-Path $dist "ext") -File -Filter *.dll)
@@ -1714,7 +1738,7 @@ jobs:
           $allowExe = @("php.exe", "php-win.exe", "phpdbg.exe", "deplister.exe", "frankenphp.exe")
           $junk = @(Get-ChildItem $dist -Recurse -File | Where-Object {
             $_.Extension -in @(".pdb", ".exp", ".res", ".def", ".ilk", ".obj", ".iobj", ".ipdb", ".manifest", ".bat") -or
-            ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev") -or
+            ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev" -and $_.Name -ine "php7embed.lib") -or
             ($_.Extension -ieq ".exe" -and $allowExe -notcontains $_.Name)
           })
           if ($junk.Count -gt 0) {
@@ -1747,5 +1771,12 @@ jobs:
           $asset = "$env:DIST.zip"
           $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-new-x86_64.zip"
           Copy-Item $asset (Join-Path $env:TEMP $name) -Force
+          # 推送 tag 触发时 Release 可能还没建（其它工作流不保证先跑完），这里补上 view/create
+          gh release view "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" `
+              --title "$env:RELEASE_TAG" `
+              --notes "FrankenPHP $env:FRANKENPHP_REF built (Windows x64, PHP $env:PHP_VERSION_RESOLVED)"
+          }
           gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
