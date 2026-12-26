@@ -78,7 +78,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r7 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header, arginfo 7.4 rewrite; r5: types.go C._Bool(persistent) -> C.int (7.4 zend_string_init); r6: compat header +zend_array_release (8.1 shim, v1.14.3), zend_hash_release now frees the HashTable; r7: types.go patch log writes to stdout (no false ##[error] annotation)"
+          Write-Host "windows-php74.yaml rev r8 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header, arginfo 7.4 rewrite; r5: types.go C._Bool(persistent) -> C.int (7.4 zend_string_init); r6: compat header +zend_array_release (8.1 shim, v1.14.3), zend_hash_release now frees the HashTable; r8: drop redundant 'patched types.go' log line (runner marks it ##[error]), self-check already proves the patch"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -584,8 +584,8 @@ jobs:
               ''
             ) -join "`n"
             [System.IO.File]::WriteAllText($tg, $gt + $helper)
-            # 直接写 stdout：Write-Host 走 information stream，runner 会把这一行标成 ##[error]（假报错注解）
-            [Console]::Out.WriteLine("patched types.go: C._Bool(persistent) -> php74PersistentFlag(persistent)")
+            # 不再单独打印 "patched types.go"：runner 稳定地把这行标成 ##[error]（假报错注解），
+            # 补丁是否生效由下方自证段的 "types.go:63: php74PersistentFlag" 输出确认即可
           }
 
           # 自证：把补丁后的关键行打进日志
