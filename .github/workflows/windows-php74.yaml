@@ -11,7 +11,8 @@
 #        * ZEND_FASTCALL 在 clang 下退化成空宏，而 php7ts.lib 里只有 vectorcall 修饰名（_emalloc@@8）
 #      → “Patch PHP headers for clang” 一步按 PHP 8.4 的写法补齐。
 #   3. frankenphp v1.14.x 的 C 层只覆盖 PHP 8.2+，7.4 比 8.0 又少一批 API（zend_result、zend_hash_release、
-#      ZVAL_STRINGL_FAST、RETURN_THROWS、Z_PARAM_*_OR_NULL、zend_argument_*、zend_is_unwind_exit），
+#      zend_array_release（v1.14.3 起在 get_full_env / get_full_server 里用）、ZVAL_STRINGL_FAST、RETURN_THROWS、
+#      Z_PARAM_*_OR_NULL、zend_argument_*、zend_is_unwind_exit），
 #      并且 arPacked / php_module_startup 参数个数 / zend_atomic 等也都不一样
 #      → “Patch FrankenPHP sources for PHP 7.4” 一步生成 frankenphp_php74_compat.h、打源码补丁并改写 arginfo。
 #   4. 7.4 的 EG(vm_interrupt) / EG(timed_out) 是 zend_bool（unsigned char），不是 8.2 的 zend_atomic_bool，
@@ -20,7 +21,8 @@
 # 降级说明（7.4 缺而这些 API 是 8.1/8.0 新增，行为上等价或更保守）：
 #   * zend_argument_value_error / zend_value_error → zend_type_error（7.4 没有 ValueError 类）
 #   * zend_is_unwind_exit → 恒 false（7.4 没有 Zend\UnwindExit）
-#   * zend_hash_release → 与 8.0 实现一致：refcount>1 减引用，否则 destroy
+#   * zend_array_release / zend_hash_release → 按 8.1 语义用 7.4 已有的 zend_array_destroy /
+#     zend_hash_destroy + pefree 补齐（immutable 数组跳过，减引用到 0 才真销毁，并释放 HashTable 本身）
 #   * arginfo 里 WITH_DEFAULT_VALUE / TYPE_MASK 的默认值与联合类型信息会丢掉（只影响反射展示，不影响调用）
 
 name: Build FrankenPHP for Windows (PHP 7.4)
@@ -76,7 +78,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74.yaml rev r5 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header, arginfo 7.4 rewrite; r5: types.go C._Bool(persistent) -> C.int (7.4 zend_string_init)"
+          Write-Host "windows-php74.yaml rev r6 - PHP 7.4 only: archives+vc15, php7ts/php7embed, ZEND_FASTCALL(__vectorcall), zend_types.h +stdbool, sapi callback casts, php74 compat header, arginfo 7.4 rewrite; r5: types.go C._Bool(persistent) -> C.int (7.4 zend_string_init); r6: compat header +zend_array_release (8.1 shim, v1.14.3), zend_hash_release now frees the HashTable"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -310,12 +312,28 @@ jobs:
             '/* (1) 8.0 才把 SUCCESS/FAILURE 换成 zend_result，7.4 只有 int */',
             'typedef int zend_result;',
             '',
-            '/* (2) 7.4 的 zend_hash_release 不存在，按 8.0 的实现顶（引用计数>1 减引用，否则销毁） */',
+            '/* (2) 8.1 才有的 zend_array_release / zend_hash_release，7.4 没有，按 8.1 语义补齐：',
+            ' *     - IS_ARRAY_IMMUTABLE（7.4 即 GC_IMMUTABLE）的数组不参与引用计数，直接跳过',
+            ' *     - GC_DELREF 减到 0 才真正销毁：普通数组用 7.4 已有的 zend_array_destroy（连 HashTable 一起释放）',
+            ' *     - 普通 hash 用 zend_hash_destroy + pefree，persistent 判定与 8.1 一致（IS_ARRAY_PERSISTENT） */',
+            'static zend_always_inline void frankenphp_php74_array_release(zend_array *array) {',
+            '  if (GC_FLAGS(array) & IS_ARRAY_IMMUTABLE) {',
+            '    return;',
+            '  }',
+            '  if (GC_DELREF(array) == 0) {',
+            '    zend_array_destroy(array);',
+            '  }',
+            '}',
+            '#define zend_array_release(array) frankenphp_php74_array_release(array)',
+            '',
             'static zend_always_inline void frankenphp_php74_hash_release(zend_array *ht) {',
-            '  if (GC_REFCOUNT(ht) > 1) {',
-            '    GC_DELREF(ht);',
-            '  } else {',
+            '  if (GC_FLAGS(ht) & IS_ARRAY_IMMUTABLE) {',
+            '    return;',
+            '  }',
+            '  if (GC_DELREF(ht) == 0) {',
+            '    bool persistent = (GC_FLAGS(ht) & IS_ARRAY_PERSISTENT) != 0;',
             '    zend_hash_destroy(ht);',
+            '    pefree(ht, persistent);',
             '  }',
             '}',
             '#define zend_hash_release(ht) frankenphp_php74_hash_release(ht)',
@@ -570,6 +588,8 @@ jobs:
           }
 
           # 自证：把补丁后的关键行打进日志
+          Select-String -Path $compat -Pattern 'define zend_array_release|define zend_hash_release|zend_array_destroy\(array\)|pefree\(ht' |
+            ForEach-Object { Write-Host ("  frankenphp_php74_compat.h:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
           Select-String -Path $c -Pattern 'frankenphp_php74_compat.h|FRANKENPHP_AUTOGLOBAL_|zend_stream_open\(' |
             ForEach-Object { Write-Host ("  frankenphp.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
           Select-String -Path $h -Pattern 'typedef zend_bool frankenphp_atomic_bool|PHP_MODULE_STARTUP_EXTRA_ARG|ZEND_HASH_MAP_FOREACH_PTR' |
