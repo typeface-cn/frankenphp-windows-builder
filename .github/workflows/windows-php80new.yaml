@@ -1,6 +1,6 @@
 # 专门编译「PHP 8.0 + FrankenPHP」Windows x64 的独立工作流（与 windows-php74.yaml、windows.yaml 互不影响）
 #
-# 用法：放到仓库的 .github/workflows/windows-php80.yaml，手动 Run workflow，
+# 用法：放到仓库的 .github/workflows/windows-php80new.yaml，手动 Run workflow，
 #       或推送 v*.*.* tag。产物：frankenphp.exe（静态链接 php8ts.lib / php8embed.lib）+ 一份 PHP 8.0 发行目录。
 #
 # 全程【源码构建】，不下载官方 php-8.0.30-Win32-vs16-x64.zip 当底座：
@@ -8,7 +8,8 @@
 #   2) 打 Rocky Linux 9 AppStream 里 php:8.0 模块的 CVE 回补（Red Hat 的 backport 集，取自 .src.rpm）：
 #      42 个补丁 = 34 个 CVE + 2 个 GHSA + 1 个 GH advisory(gh22643) + 4 个上游 8.2.x 整文件回补
 #      + 1 个 soap 段错误修复(php-8.0.30-soap.patch)；对 vanilla php-8.0.30 实测全部干净应用、0 个 .rej
-#   2b) 补 PHP2Shell（CVE-2026-109618/109619）剩下的那一处（另两处 8.0.30 已自带；直接改 main/main.c）
+#   2b) 补 PHP2Shell（CVE-2026-109618/109619）剩下的那一处（前两处由 Rocky 9 的
+#       php-from-8.2.x-to-8.0.patch 带进来；直接改 main/main.c）
 #   3) 下载 php-sdk 的 vs16 x64 构建依赖（37 个包，解压成 deps\{include,lib,bin}）
 #   4) 用 MSVC 14.29（vs16，与官方 8.0 包同一档）buildconf + configure + nmake 编出 php8ts.dll /
 #      php8embed.lib / php.exe / ext\*.dll / phpdbg.exe / php8phpdbg.dll
@@ -24,11 +25,12 @@
 # 与 7.4 版的差别（都写在对应步骤里）：
 #   1. 库名是 php8ts.lib / php8embed.lib（7.4 是 php7ts/php7embed），构建依赖是 vs16 而不是 vc15；
 #   2. 官方 8.0 包的扩展是 39 个 dll 而不是 40：xmlrpc 在 8.0 已移出核心（进 PECL），
-#      gd2 改名为 gd，oci8 从 12c 换成 19c（php_oci8_19.dll）—— “41 个扩展”在 8.0 上就是
-#      39 个 ext dll + dev\php8ts.lib = 40 个条目，断言按官方 8.0 zip 的实际清单逐个核；
+#      gd2 改名为 gd，oci8 从 12c 换成 19c（php_oci8_19.dll）—— “41 个条目”在 8.0 上就是
+#      39 个 ext dll + dev\php8ts.lib + php8embed.lib = 41，断言按官方 8.0 zip 的实际清单逐个核；
 #   3. frankenphp v1.14.x 的 C 层只覆盖 8.2+，8.0 上编译缺 9 处（4 处 “8.2 以下通用” + 5 处 “8.0 独有”），
 #      已合并成一个补丁步骤 “Patch FrankenPHP sources for PHP 8.0” 全部补齐（没有单独的 8.1 步骤）；
-#   4. 8.0.30 已经自带 PHP2Shell 的前两处修复（OOM 直接 _exit、multipart 只收两个头 + part 上限），
+#   4. 打完 Rocky 9 安全补丁后已经含 PHP2Shell 的前两处修复（OOM 直接 _exit、multipart 只收两个头 + part 上限；
+#      vanilla 8.0.30 只有 max_multipart_body_parts，前两处由 php-from-8.2.35-to-8.0.patch 带进来），
 #      只差“请求收尾清 EG 错误/异常状态”这一处，见 “Backport PHP2Shell” 一步。
 #
 # 安全边界（必须知道）：
@@ -40,11 +42,11 @@
 #   * CGI 专属的 CVE-2024-4577/-8925/-8926/-8927 在补丁里，但本包根本不编 php-cgi.exe、也不编
 #     Apache SAPI —— 这一整类攻击面直接不存在；
 #   * 残余风险（OpenSSL 1.1.1t、PECL 扩展、补丁基线之后的新 CVE）写进包内 SECURITY-NOTES.txt；
-#   * 发行包内容对齐官方 zip：只放 php.exe / php8ts.dll / ext\*.dll / frankenphp.exe / dev\php8ts.lib /
+#   * 发行包内容对齐官方 zip：只放 php.exe / php8ts.dll / php8embed.lib / ext\*.dll / frankenphp.exe / dev\php8ts.lib /
 #     说明文件；第三方 dll 由 dumpbin 导入表推导（不整目录搬运 deps\bin，因此没有 pdb/exp/res/def、
 #     命令行工具，以及静态链进 php8ts.dll 的 libxml2/onig/libpng/tidy/qdbm 之类多余 dll）。
 
-name: Build FrankenPHP for Windows (PHP 8.0new)
+name: Build FrankenPHP for Windows (PHP 8.0, source build)
 
 on:
   workflow_dispatch:
@@ -99,7 +101,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php80.yaml rev r5 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + official-zip backfill for any extension nmake misses + frankenphp 8.0 source-compat (single step, 9 hunks: <8.2 shims + 8.0-only) + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows-php80new.yaml rev r6 - SOURCE BUILD: php-8.0.30 vanilla + Rocky 9 php:8.0 CVE backports (spec PatchNNN, security-only) + PHP2Shell 3rd hunk inserted into main/main.c by anchor (no base64/patch) + vs16 deps (packages-8.0-vs16-x64-stable) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Makefile assertion, Git usr-bin appended to PATH so MSVC link.exe wins) + oci8-19 via instantclient_19 root + 39 official extension dlls (gd / oci8_19 / no xmlrpc) + phpdbg/phpdbgs + php8embed.lib at dist root + official-zip backfill for any extension nmake misses + frankenphp 8.0 source-compat (single step, 9 hunks: <8.2 shims + 8.0-only) + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -369,7 +371,7 @@ jobs:
             $sec.Count, $cves.Count, $ghsas.Count, (@($sec | Where-Object { $_.File -match 'from-8\.2' }).Count))
           Write-Host ("CVE: " + ($cves -join ", "))
 
-          # ---- 5) 自证：关键加固必须在树里（8.0.30 自带的那两处 + 下面 PHP2Shell 要补的那处）----
+          # ---- 5) 自证：关键加固必须在树里（补丁后已有的那两处 + 下面 PHP2Shell 要补的那处）----
           foreach ($needle in @("php_mime_should_save_hdr", "max_multipart_body_parts", "zend_mm_safe_error_ex")) {
             $hit = Select-String -Path (Join-Path $src "main\rfc1867.c"), (Join-Path $src "Zend\zend_alloc.c") -Pattern $needle -SimpleMatch |
                    Select-Object -First 1
@@ -381,11 +383,11 @@ jobs:
           "PHP_PATCH_COUNT=$($sec.Count)" >> $env:GITHUB_ENV
           "PHP_PATCH_CVE_COUNT=$($cves.Count)" >> $env:GITHUB_ENV
 
-      # PHP2Shell（CVE-2026-109618 / CVE-2026-109619）在 8.0.30 上只缺一处，这里直接改源码，不用 patch/base64：
-      #   1) 内存耗尽不再 longjmp 回引擎 —— 8.0.30 已自带（Zend/zend_alloc.c 的 zend_mm_safe_error_ex()
-      #      已经是 fprintf(stderr) + zend_on_hard_exit() + _exit(1)，压根不回到引擎）；
+      # PHP2Shell（CVE-2026-109618 / CVE-2026-109619）在打完 Rocky 9 补丁的 8.0.30 上只缺一处，这里直接改源码，不用 patch/base64：
+      #   1) 内存耗尽不再 longjmp 回引擎 —— 补丁后已有（Zend/zend_alloc.c 的 zend_mm_safe_error_ex()，
+      #      由 php-from-8.2.35-to-8.0.patch 带进来，已是 fprintf(stderr) + zend_on_hard_exit() + _exit(1)，压根不回到引擎）；
       #   2) multipart 只保留 Content-Disposition / Content-Type 头、忽略重复头、限制 part 数量
-      #      —— 8.0.30 也已自带（php_mime_should_save_hdr() + max_multipart_body_parts）；
+      #      —— 补丁后已有（php_mime_should_save_hdr() 来自 from-8.2.35，max_multipart_body_parts 是 8.0.30 原版就有）；
       #   3) 请求收尾清空 EG 上的错误/异常状态 —— 8.0.30 没有，本步回补：在 php_request_shutdown()
       #      末尾（PG(modules_activated) = 0; 之后、函数右括号之前）插入
       #      EG(exception) = NULL; + EG(error_reporting) = E_ALL;
@@ -403,14 +405,14 @@ jobs:
           $main = Join-Path $src "main\main.c"
           if (-not (Test-Path $main)) { throw "not found: $main" }
 
-          # 先把“8.0.30 已自带的两处”再确认一遍，说明为什么这份改动只有 main/main.c 一段
+          # 先把“补丁后已有的两处”再确认一遍，说明为什么这份改动只有 main/main.c 一段
           $alloc = Join-Path $src "Zend\zend_alloc.c"
-          if (-not (Select-String -Path $alloc -Pattern "zend_mm_safe_error_ex" -SimpleMatch)) { throw "8.0.30 应该自带 zend_mm_safe_error_ex" }
-          if (-not (Select-String -Path $alloc -Pattern "zend_on_hard_exit" -SimpleMatch)) { throw "8.0.30 的 OOM 处理应该走 zend_on_hard_exit（fail-stop）" }
+          if (-not (Select-String -Path $alloc -Pattern "zend_mm_safe_error_ex" -SimpleMatch)) { throw "打完 Rocky 补丁后应该自带 zend_mm_safe_error_ex" }
+          if (-not (Select-String -Path $alloc -Pattern "zend_on_hard_exit" -SimpleMatch)) { throw "OOM 处理应该走 zend_on_hard_exit（fail-stop）" }
           $rfc = Join-Path $src "main\rfc1867.c"
-          if (-not (Select-String -Path $rfc -Pattern "php_mime_should_save_hdr" -SimpleMatch)) { throw "8.0.30 应该自带 php_mime_should_save_hdr" }
+          if (-not (Select-String -Path $rfc -Pattern "php_mime_should_save_hdr" -SimpleMatch)) { throw "打完 Rocky 补丁后应该自带 php_mime_should_save_hdr" }
           if (-not (Select-String -Path $rfc -Pattern "max_multipart_body_parts" -SimpleMatch)) { throw "8.0.30 应该自带 max_multipart_body_parts" }
-          Write-Host "8.0.30 已含：OOM fail-stop + multipart 头过滤/part 上限；本步只补请求收尾清状态"
+          Write-Host "补丁后源码已含：OOM fail-stop + multipart 头过滤/part 上限；本步只补请求收尾清状态"
 
           $mt = [System.IO.File]::ReadAllText($main)
           if ($mt -match 'PHP2Shell') {
@@ -1198,7 +1200,10 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $tree -Force
 
           $env:PATH = (Join-Path $env:PHP_DEPS "bin") + ";" + $phpBin + ";" + $env:PATH
-          # php_xxx.dll -> 扩展名（oci8_12c 注册的名字是 oci8；phpdbg_webhelper 由 phpdbg 自己加载，不做测试）
+          # php_xxx.dll -> 扩展名。注意：PHP 加载时只按文件名拼 php_<name>.dll，不校验模块注册名，
+          # 所以 oci8 的 dll 必须用它自己的文件名（extension=oci8_19 -> php_oci8_19.dll），
+          # 不能改成 extension=oci8（那会去找并不存在的 php_oci8.dll，必然报加载失败）。
+          # phpdbg_webhelper 由 phpdbg 自己加载，不做测试。
           $report = @()
           foreach ($dll in $missing) {
             $srcDll = Get-ChildItem $tree -Recurse -Filter $dll -File | Select-Object -First 1
@@ -1206,7 +1211,6 @@ jobs:
             Copy-Item $srcDll.FullName (Join-Path $extDir $dll) -Force
             $base = [IO.Path]::GetFileNameWithoutExtension($dll)
             $name = if ($base.StartsWith("php_")) { $base.Substring(4) } else { $base }
-            if ($name -eq "oci8_19") { $name = "oci8" }
             $dirKey = if ($name -eq "opcache") { "zend_extension" } else { "extension" }   # opcache 是 zend 扩展
             if ($name -eq "phpdbg_webhelper") {
               Write-Host "  $dll: 跳过加载测试（只由 phpdbg.exe 使用）"
@@ -1375,9 +1379,13 @@ jobs:
             Write-Host "lib\enchant: 拼写后端插件已带上"
           }
 
-          # 1c) dev\：跟官方包一样只放 php8ts.lib
+          # 1c) 导入库：跟官方 8.0 包一样 —— 根目录 php8embed.lib（embed SAPI 的导入库，
+          #     FrankenPHP 链接用的就是这两个）+ dev\php8ts.lib
           New-Item -ItemType Directory -Force -Path (Join-Path $dist "dev") | Out-Null
           Copy-Item (Join-Path $env:PHP_BIN "php8ts.lib") (Join-Path $dist "dev\php8ts.lib") -Force
+          if (Test-Path (Join-Path $env:PHP_BIN "php8embed.lib")) {
+            Copy-Item (Join-Path $env:PHP_BIN "php8embed.lib") (Join-Path $dist "php8embed.lib") -Force
+          } else { throw "php8embed.lib 不在 PHP_BIN（官方 8.0 包的根目录里有这个文件）" }
 
           # 1d) openssl.cnf：php_openssl 在 Windows 上要靠它
           $cnf = Join-Path $env:PHP_DEPS "openssl.cnf"
@@ -1402,7 +1410,7 @@ jobs:
             "Build time: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC",
             "PHP version: $env:PHP_VERSION_RESOLVED (Thread Safe, x86_64, source build on MSVC 14.29 / vs16)",
             "Source: php-8.0.30.tar.gz + Rocky 9 php:8.0 $env:PHP_PATCH_SET ($env:PHP_PATCH_COUNT patches, $env:PHP_PATCH_CVE_COUNT CVE) + PHP2Shell (CVE-2026-109618/109619)",
-            "Extensions: 39 shared dlls (official PHP 8.0 set: gd, oci8_19, no xmlrpc) + phpdbg, see php.ini",
+            "Extensions: 39 shared dlls (official PHP 8.0 set: gd, oci8_19, no xmlrpc) + dev\php8ts.lib + php8embed.lib = 41 items, see php.ini",
             "Runtime: FrankenPHP $env:FRANKENPHP_REF, Windows x86_64"
           )
           [System.IO.File]::WriteAllText((Join-Path $dist "snapshot.txt"), (($snapshot -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
@@ -1429,7 +1437,7 @@ jobs:
           }
 
           # 3) 关键文件校验（8.0 的库名是 php8ts；php.ini 由下一步生成，这里只要求运行必需的几个）
-          foreach ($f in @("frankenphp.exe", "php8ts.dll", "php.exe", "ext\php_curl.dll", "dev\php8ts.lib")) {
+          foreach ($f in @("frankenphp.exe", "php8ts.dll", "php.exe", "php8embed.lib", "ext\php_curl.dll", "dev\php8ts.lib")) {
             if (-not (Test-Path (Join-Path $dist $f))) { throw "missing in dist: $f" }
           }
 
@@ -1473,7 +1481,7 @@ jobs:
           #  只写 8.0 认得、且包里确实存在的扩展（gd / oci8_19 的键名跟 7.4 不一样）；不写 php_oci8/php_odbc 之类需要外部客户端的。
           $iniLines = @(
             '; php.ini for FrankenPHP on Windows (PHP 8.0 x64 ZTS) - hardened defaults',
-            '; Generated by .github/workflows/windows-php80.yaml. Read SECURITY-NOTES.txt first.',
+            '; Generated by .github/workflows/windows-php80new.yaml. Read SECURITY-NOTES.txt first.',
             '; 注意：这是 PHP 8.0 的 ini，7.4 那套 xmlrpc / gd2 / oci8_12c 的键名在这里都不适用。',
             '[PHP]',
             'engine = On',
@@ -1616,11 +1624,12 @@ jobs:
             '   openssl3 / datetests 等）一律跳过 —— 它们改的是 m4 与 scripts，Windows 构建不读。',
             '',
             '   此外，PHP2Shell（CVE-2026-109618 / CVE-2026-109619，CVSS 9.2，已被在野利用、',
-            '   已进 CISA KEV）也做了回补。这套漏洞的完整修复有三处，8.0.30 已自带其中两处，',
-            '   本包只补了缺的第三处（打 main/main.c，见 "Backport PHP2Shell" 一步）：',
-            '   - [8.0.30 自带] 内存耗尽不再 longjmp 回引擎（漏洞根源）：Zend/zend_alloc.c 的',
+            '   已进 CISA KEV）也做了回补。这套漏洞的完整修复有三处，打完 Rocky 9 安全补丁后',
+            '   已含其中两处（由 php-from-8.2.x-to-8.0.patch 带进来；vanilla 8.0.30 只有',
+            '   max_multipart_body_parts），本包只补了缺的第三处（打 main/main.c，见 "Backport PHP2Shell" 一步）：',
+            '   - [补丁后已有] 内存耗尽不再 longjmp 回引擎（漏洞根源）：Zend/zend_alloc.c 的',
             '     zend_mm_safe_error_ex() 已改为 fprintf(stderr) + zend_on_hard_exit() + _exit(1)；',
-            '   - [8.0.30 自带] multipart 只保留 Content-Disposition / Content-Type 头、忽略重复头、',
+            '   - [补丁后已有] multipart 只保留 Content-Disposition / Content-Type 头、忽略重复头、',
             '     限制 part 数量（max_multipart_body_parts，默认 -1 = max_input_vars + max_file_uploads）；',
             '   - [本包回补] 请求收尾清空 EG 上的错误/异常状态（EG(exception)=NULL、error_reporting 复位），',
             '     避免驻留 SAPI（FrankenPHP worker）里上一个请求的异常/错误掩码漏到下一个请求。',
@@ -1630,15 +1639,16 @@ jobs:
             '   （bz2 com_dotnet curl dba enchant exif ffi fileinfo ftp gd gettext gmp imap intl ldap',
             '   mbstring mysqli oci8_19 odbc opcache openssl pdo_firebird pdo_mysql pdo_oci pdo_odbc',
             '   pdo_pgsql pdo_sqlite pgsql phpdbg_webhelper shmop snmp soap sockets sodium sqlite3',
-            '   sysvshm tidy xsl zend_test），全部编出来，另带 phpdbg.exe / php8phpdbg.dll。',
-            '   为什么不是 41：7.4 官方包是 40 个 dll（含 xmlrpc），PHP 8.0 把 xmlrpc 移出核心（进 PECL），',
-            '   同时 gd2 改名 gd、oci8_12c 换成 oci8_19，所以 8.0 的官方集合是 39 个 dll + dev\php8ts.lib。',
+            '   sysvshm tidy xsl zend_test），全部编出来，另带 php.exe / php-win.exe / phpdbg.exe / php8phpdbg.dll，',
+            '   以及根目录的 php8embed.lib 与 dev\php8ts.lib。',
+            '   为什么不是 41 个扩展 dll：7.4 官方包是 40 个 dll（含 xmlrpc），PHP 8.0 把 xmlrpc 移出核心（进 PECL），',
+            '   同时 gd2 改名 gd、oci8_12c 换成 oci8_19，所以 8.0 的官方集合是 39 个 dll + dev\php8ts.lib + php8embed.lib = 41 个条目。',
             '   php.ini 只默认加载常用的一批；com_dotnet / oci8_19 / pdo_oci / pdo_firebird / odbc /',
             '   ffi / dba / imap / ldap / snmp / enchant / tidy / xsl 等在 php.ini 里注释掉了，',
             '   用之前自己打开（com_dotnet 会引入 new COM("WScript.Shell") 这类 webshell 常用通道，',
             '   oci8_19 需要另外装 Oracle Instant Client 19c，pdo_firebird 需要 fbclient.dll）。',
             '',
-            '   只删掉两个 SAPI：',
+            '   不编也不发布两个 SAPI（configure 里 --disable-cgi，也不编 Apache SAPI）：',
             '   - php-cgi.exe        CGI SAPI。CVE-2024-4577（Windows 代码页 Best-Fit 参数注入 RCE，',
             '                        已被在野利用）及其绕过 CVE-2024-8926、cgi.force_redirect 绕过',
             '                        CVE-2024-8927、multipart 解析 CVE-2024-8925 全部只存在于 CGI SAPI，',
@@ -1676,7 +1686,7 @@ jobs:
           foreach ($f in @("php-cgi.exe", "php8apache2_4.dll", "php.ini-development", "php.ini-production")) {
             if (Test-Path (Join-Path $dist $f)) { throw "packaging failed: $f 不该出现在包里" }
           }
-          foreach ($f in @("phpdbg.exe", "php8phpdbg.dll", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_19.dll", "ext\php_gd.dll")) {
+          foreach ($f in @("phpdbg.exe", "php8phpdbg.dll", "php8embed.lib", "dev\php8ts.lib", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_19.dll", "ext\php_gd.dll")) {
             if (-not (Test-Path (Join-Path $dist $f))) { throw "packaging failed: $f 缺失（官方包里有的组件）" }
           }
           $distExt = @(Get-ChildItem (Join-Path $dist "ext") -File -Filter *.dll)
@@ -1728,7 +1738,7 @@ jobs:
           $allowExe = @("php.exe", "php-win.exe", "phpdbg.exe", "frankenphp.exe")
           $junk = @(Get-ChildItem $dist -Recurse -File | Where-Object {
             $_.Extension -in @(".pdb", ".exp", ".res", ".def", ".ilk", ".obj", ".iobj", ".ipdb", ".manifest", ".bat") -or
-            ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev") -or
+            ($_.Extension -ieq ".lib" -and $_.DirectoryName -notlike "*\dev" -and $_.Name -ine "php8embed.lib") -or
             ($_.Extension -ieq ".exe" -and $allowExe -notcontains $_.Name)
           })
           if ($junk.Count -gt 0) {
@@ -1761,5 +1771,12 @@ jobs:
           $asset = "$env:DIST.zip"
           $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-new-x86_64.zip"
           Copy-Item $asset (Join-Path $env:TEMP $name) -Force
+          # 推送 tag 触发时 Release 可能还没建（其它工作流不保证先跑完），这里补上 view/create
+          gh release view "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" `
+              --title "$env:RELEASE_TAG" `
+              --notes "FrankenPHP $env:FRANKENPHP_REF built (Windows x64, PHP $env:PHP_VERSION_RESOLVED)"
+          }
           gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
