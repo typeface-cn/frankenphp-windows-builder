@@ -1,8 +1,7 @@
-# 专门编译「PHP 8.1.34 + FrankenPHP」Windows x64 的独立工作流（与 windows-php74.yaml、windows-php80.yaml 互不影响）
+# 专门编译「PHP 8.1.34 + FrankenPHP」Windows x64 的独立工作流（与 windows-php74new.yaml、windows-php80new.yaml、windows.yaml 互不影响）
 #
-# 用法：本文件名建议 windows-php81.yaml；放进仓库后重命名为 .github/workflows/windows.yaml 即可
-#       （若仓库里还要保留那份 8.0-8.5 多版本的 windows.yaml，就直接用 windows-php81.yaml 这个名字，
-#        两者互不干扰）。手动 Run workflow，或推送 v*.*.* tag。
+# 用法：本文件就是 .github/workflows/windows-php81new.yaml（若想换名字，改成 windows-php81.yaml 也可以，
+#       只要别覆盖那份 8.0-8.5 多版本的 windows.yaml）。手动 Run workflow，或推送 v*.*.* tag。
 #       产物：frankenphp.exe（静态链接 php8ts.lib / php8embed.lib）+ 一份 PHP 8.1 发行目录。
 #
 # 全程【源码构建】，不下载官方 php-8.1.34-Win32-vs16-x64.zip 当底座：
@@ -41,7 +40,7 @@
 #      因此 “41 个”在 8.1 上 = 39 个 ext dll + dev\php8ts.lib + php8embed.lib = 41 个条目；
 #   3. frankenphp v1.14.x 的 C 层只覆盖 8.2+，8.1 需要 4 处 shim（8.2 以下通用那 4 处），
 #      没有 8.0 独有的 TSRMLS / autoglobals / interned / zend_stream_open 那 5 处；
-#   4. PHP2Shell 三处修复 8.1.34 一处都没有（8.0.30 自带前两处、只缺第三处），所以整份由 Ubuntu 的
+#   4. PHP2Shell 三处修复 8.1.34 一处都没有（8.0 线在打完 Rocky 补丁后才有前两处、只缺第三处），所以整份由 Ubuntu 的
 #      CVE-2026-109618_109619.patch 提供，本工作流只负责断言它真的落在树里。
 #
 # 安全边界（必须知道）：
@@ -54,7 +53,7 @@
 #     php8embed.lib / 说明文件；第三方 dll 由 dumpbin 导入表推导（不整目录搬运 deps\bin，因此没有
 #     pdb/exp/res/def、命令行工具，以及静态链进 php8ts.dll 的 libxml2/onig/libpng/tidy/qdbm 之类多余 dll）。
 
-name: Build FrankenPHP for Windows (PHP 8.1new)
+name: Build FrankenPHP for Windows (PHP 8.1, source build)
 
 on:
   workflow_dispatch:
@@ -111,7 +110,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows.yaml rev r4 (PHP 8.1.34 only) - SOURCE BUILD: php-8.1.34 vanilla + Ubuntu 22.04 php8.1 8.1.2-1ubuntu2.29 security set (80 CVE/GHSA patches, 5-way classify: reverse-dryrun / apply / test-only-rejects / coverage>=80% / explicit-skip + revert-on-duplicate-insert (C2084/C2374 class, .c+.h, adj-line)) + PHP2Shell via CVE-2026-109618_109619.patch (all three hunks, asserted) + http_fopen_wrapper.c whole-file backport from the Ubuntu tree + vs16 deps (packages-8.1-vs16-x64-stable, ICU 70.1) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Git usr-bin appended to PATH) + oci8-19 + 39 official extension dlls (incl. dl_test, NO phpdbg_webhelper) + php8embed.lib at root + frankenphp 8.1 source-compat (4 hunks, <8.2 only) + dist whitelisted, deps from dumpbin import tables, junk purge"
+          Write-Host "windows-php81new.yaml rev r5 (PHP 8.1.34 only) - SOURCE BUILD: php-8.1.34 vanilla + Ubuntu 22.04 php8.1 8.1.2-1ubuntu2.29 security set (80 CVE/GHSA patches, 5-way classify: reverse-dryrun / apply / test-only-rejects / coverage>=80% / explicit-skip + revert-on-duplicate-insert (C2084/C2374 class, .c+.h, adj-line)) + PHP2Shell via CVE-2026-109618_109619.patch (all three hunks, asserted) + http_fopen_wrapper.c whole-file backport from the Ubuntu tree + vs16 deps (packages-8.1-vs16-x64-stable, ICU 70.1) + MSVC 14.29 configure (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, Git usr-bin appended to PATH) + oci8-19 + 39 official extension dlls (incl. dl_test, NO phpdbg_webhelper) + php8embed.lib at root + frankenphp 8.1 source-compat (4 hunks, <8.2 only) + dist whitelisted, deps from dumpbin import tables, junk purge"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -637,7 +636,7 @@ jobs:
           "PHP_PATCH_SKIPPED=$($skip.Count)" >> $env:GITHUB_ENV
 
       # PHP2Shell（CVE-2026-109618 / CVE-2026-109619，CVSS 9.2，已被在野利用、已进 CISA KEV）。
-      # 与 8.0 线的关键差别：8.0.30 自带三处修复里的两处（OOM fail-stop、multipart 头过滤），只缺
+      # 与 8.0 线的关键差别：8.0 线打完 Rocky 补丁后已有三处修复里的两处（OOM fail-stop、multipart 头过滤），只缺
       # “请求收尾清 EG 状态”；而 8.1.34 三处一处都没有（8.1 分支的 EOL minimal mitigation 晚于 8.1.34
       # 的发行）。所以这里不自己写补丁：上一步的 CVE-2026-109618_109619.patch（Ubuntu 收的正是 upstream
       # EOL branch 的 minimal mitigation）把三处全带进来，本步只做逐点断言 —— 缺任何一处就失败。
@@ -1273,7 +1272,10 @@ jobs:
           Expand-Archive -Path $zip -DestinationPath $tree -Force
 
           $env:PATH = (Join-Path $env:PHP_DEPS "bin") + ";" + $phpBin + ";" + $env:PATH
-          # php_xxx.dll -> 扩展名（oci8_19 注册的名字是 oci8；dl_test 是自测扩展，能正常加载）
+          # php_xxx.dll -> 扩展名。注意：PHP 加载时只按文件名拼 php_<name>.dll，不校验模块注册名，
+          # 所以 oci8 的 dll 必须用它自己的文件名（extension=oci8_19 -> php_oci8_19.dll），
+          # 不能改成 extension=oci8（那会去找并不存在的 php_oci8.dll，必然报加载失败）。
+          # dl_test 是自测扩展，按文件名 dl_test 加载。
           $report = @()
           foreach ($dll in $missing) {
             $srcDll = Get-ChildItem $tree -Recurse -Filter $dll -File | Select-Object -First 1
@@ -1281,7 +1283,6 @@ jobs:
             Copy-Item $srcDll.FullName (Join-Path $extDir $dll) -Force
             $base = [IO.Path]::GetFileNameWithoutExtension($dll)
             $name = if ($base.StartsWith("php_")) { $base.Substring(4) } else { $base }
-            if ($name -eq "oci8_19") { $name = "oci8" }
             $dirKey = if ($name -eq "opcache") { "zend_extension" } else { "extension" }   # opcache 是 zend 扩展
             $out = & (Join-Path $phpBin "php.exe") -n -d "extension_dir=$extDir" -d "$dirKey=$name" -r "echo 'LOADED';" 2>&1
             $txt = ($out | Out-String).Trim()
@@ -1548,7 +1549,7 @@ jobs:
           #  只写 8.1 认得、且包里确实存在的扩展（gd / oci8_19 的键名跟 7.4 不一样）；不写 php_oci8/php_odbc 之类需要外部客户端的。
           $iniLines = @(
             '; php.ini for FrankenPHP on Windows (PHP 8.1 x64 ZTS) - hardened defaults',
-            '; Generated by .github/workflows/windows.yaml. Read SECURITY-NOTES.txt first.',
+            '; Generated by .github/workflows/windows-php81new.yaml. Read SECURITY-NOTES.txt first.',
             '; 注意：这是 PHP 8.1 的 ini —— 有 dl_test、没有 xmlrpc，gd 叫 php_gd、oci8 叫 php_oci8_19。',
             '[PHP]',
             'engine = On',
@@ -1718,7 +1719,7 @@ jobs:
             '   用之前自己打开（com_dotnet 会引入 new COM("WScript.Shell") 这类 webshell 常用通道，',
             '   oci8_19 需要另外装 Oracle Instant Client 19c，pdo_firebird 需要 fbclient.dll）。',
             '',
-            '   只删掉两个 SAPI：',
+            '   不编也不发布两个 SAPI（configure 里 --disable-cgi，也不编 Apache SAPI）：',
             '   - php-cgi.exe        CGI SAPI。CVE-2024-4577（Windows 代码页 Best-Fit 参数注入 RCE，',
             '                        已被在野利用）及其绕过 CVE-2024-8926、cgi.force_redirect 绕过',
             '                        CVE-2024-8927、multipart 解析 CVE-2024-8925 全部只存在于 CGI SAPI，',
@@ -1843,5 +1844,12 @@ jobs:
           $asset = "$env:DIST.zip"
           $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-new-x86_64.zip"
           Copy-Item $asset (Join-Path $env:TEMP $name) -Force
+          # 推送 tag 触发时 Release 可能还没建（其它工作流不保证先跑完），这里补上 view/create
+          gh release view "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" `
+              --title "$env:RELEASE_TAG" `
+              --notes "FrankenPHP $env:FRANKENPHP_REF built (Windows x64, PHP $env:PHP_VERSION_RESOLVED)"
+          }
           gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
