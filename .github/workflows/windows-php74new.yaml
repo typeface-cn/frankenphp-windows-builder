@@ -20,7 +20,8 @@
 #        * ZEND_FASTCALL 在 clang 下退化成空宏，而 php7ts.lib 里只有 vectorcall 修饰名（_emalloc@@8）
 #      → “Patch PHP headers for clang” 一步按 PHP 8.4 的写法补齐。
 #   3. frankenphp v1.14.x 的 C 层只覆盖 PHP 8.2+，7.4 比 8.0 又少一批 API（zend_result、zend_hash_release、
-#      ZVAL_STRINGL_FAST、RETURN_THROWS、Z_PARAM_*_OR_NULL、zend_argument_*、zend_is_unwind_exit），
+#      ZVAL_STRINGL_FAST、RETURN_THROWS、Z_PARAM_*_OR_NULL、zend_argument_*、zend_is_unwind_exit、
+#      zend_array_release / zend_hash_release），
 #      并且 arPacked / php_module_startup 参数个数 / zend_atomic 等也都不一样
 #      → “Patch FrankenPHP sources for PHP 7.4” 一步生成 frankenphp_php74_compat.h、打源码补丁并改写 arginfo。
 #   4. 7.4 的 EG(vm_interrupt) / EG(timed_out) 是 zend_bool（unsigned char），不是 8.2 的 zend_atomic_bool，
@@ -29,7 +30,7 @@
 # 降级说明（7.4 缺而这些 API 是 8.1/8.0 新增，行为上等价或更保守）：
 #   * zend_argument_value_error / zend_value_error → zend_type_error（7.4 没有 ValueError 类）
 #   * zend_is_unwind_exit → 恒 false（7.4 没有 Zend\UnwindExit）
-#   * zend_hash_release → 与 8.0 实现一致：refcount>1 减引用，否则 destroy
+#   * zend_array_release / zend_hash_release → 与 8.0 实现一致：refcount>1 减引用，否则 destroy
 #   * arginfo 里 WITH_DEFAULT_VALUE / TYPE_MASK 的默认值与联合类型信息会丢掉（只影响反射展示，不影响调用）
 #
 # 安全（r8）：PHP 7.4 已于 2022-11-28 EOL，上游 php-src 的 PHP-7.4 分支停在 2022-10-31，没有 7.4.34，
@@ -111,7 +112,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74new.yaml rev r23 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; frankenphp 7.4 compat / hardening kept"
+          Write-Host "windows-php74new.yaml rev r24 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -534,7 +535,10 @@ jobs:
             '/* (1) 8.0 才把 SUCCESS/FAILURE 换成 zend_result，7.4 只有 int */',
             'typedef int zend_result;',
             '',
-            '/* (2) 7.4 的 zend_hash_release 不存在，按 8.0 的实现顶（引用计数>1 减引用，否则销毁） */',
+            '/* (2) 7.4 没有 zend_array_release / zend_hash_release（都是 8.0 才有，',
+            ' *     8.0 里 zend_hash_release 本身就是 zend_array_release 的别名）。',
+            ' *     v1.14.3 起 frankenphp.c 用 zend_array_release，两个名字都要顶上，',
+            ' *     按 8.0 的实现：引用计数>1 减引用，否则销毁 */',
             'static zend_always_inline void frankenphp_php74_hash_release(zend_array *ht) {',
             '  if (GC_REFCOUNT(ht) > 1) {',
             '    GC_DELREF(ht);',
@@ -542,7 +546,12 @@ jobs:
             '    zend_hash_destroy(ht);',
             '  }',
             '}',
+            '#ifndef zend_hash_release',
             '#define zend_hash_release(ht) frankenphp_php74_hash_release(ht)',
+            '#endif',
+            '#ifndef zend_array_release',
+            '#define zend_array_release(ht) frankenphp_php74_hash_release(ht)',
+            '#endif',
             '',
             '/* (3) 8.0 的 ZVAL_STRINGL_FAST / ZEND_UNREACHABLE */',
             '#define ZVAL_STRINGL_FAST(zv, s, len) ZVAL_STRINGL(zv, s, len)',
@@ -602,6 +611,15 @@ jobs:
           ) -join "`n"
           [System.IO.File]::WriteAllText($compat, $hdr + "`n")
           Write-Host "wrote frankenphp_php74_compat.h"
+
+          # 源码一旦升级，8.0+ 的调用可能换名/新增（v1.14.3 就把 zend_hash_release 换成了
+          # zend_array_release）。这里提前核对，别再拖到 clang 编译阶段才报 undeclared function。
+          foreach ($api in @('zend_array_release', 'zend_hash_release', 'zend_is_unwind_exit',
+                             'zend_argument_value_error', 'ZVAL_STRINGL_FAST', 'RETURN_THROWS')) {
+            if ($ct.Contains($api + '(') -and -not $hdr.Contains('#define ' + $api)) {
+              throw "frankenphp.c 用到 8.0+ 的 $api，但 frankenphp_php74_compat.h 没有补"
+            }
+          }
 
           # ---------- 2) frankenphp.c / frankenphp.h 补丁（锚点精确替换，找不到就报错） ----------
           $pairs = @(
@@ -803,9 +821,10 @@ jobs:
           Select-String -Path $tg -Pattern 'php74PersistentFlag' |
             ForEach-Object { Write-Host ("  types.go:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
-          # 收尾自证：5 处改写必须都还在（源码一改版就会在这里炸，而不是拖到编译阶段才报奇怪的错）
+          # 收尾自证：6 处改写必须都还在（源码一改版就会在这里炸，而不是拖到编译阶段才报奇怪的错）
           $must = @(
             @($c, 'frankenphp_php74_compat.h'),
+            @($compat, '#define zend_array_release'),
             @($h, 'typedef zend_bool frankenphp_atomic_bool'),
             @($h, 'PHP_MODULE_STARTUP_EXTRA_ARG'),
             @($t, 'arData[index].val'),
@@ -819,7 +838,7 @@ jobs:
           # Actions 的 pwsh 包装最后会 `exit $LASTEXITCODE`，任何一条命令返回非 0（哪怕无伤）都会把整个
           # step 标红，看起来像“补丁失败”。这里显式清零并退出，只有真的 throw 才算失败。
           $global:LASTEXITCODE = 0
-          Write-Host "frankenphp 7.4 兼容改写完成: 5/5 命中, exit 0"
+          Write-Host "frankenphp 7.4 兼容改写完成: $($must.Count)/$($must.Count) 命中, exit 0"
           exit 0
 
       # PHP 官方 Windows 构建依赖（vc15 = VS2017 v141，7.4 官方包就是这套）。
