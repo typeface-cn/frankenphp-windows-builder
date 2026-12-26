@@ -754,5 +754,12 @@ jobs:
           $asset = "$env:DIST.zip"
           $name = "frankenphp-windows-php$env:PHP_VERSION_WANT-x86_64.zip"
           Copy-Item $asset (Join-Path $env:TEMP $name) -Force
+          # 推送 tag 触发时 Release 可能还没建（其它工作流不保证先跑完），这里补上 view/create
+          gh release view "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:RELEASE_TAG" --repo "$env:GITHUB_REPOSITORY" `
+              --title "$env:RELEASE_TAG" `
+              --notes "FrankenPHP $env:FRANKENPHP_REF built (Windows x64, PHP $env:PHP_VERSION_RESOLVED)"
+          }
           gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $name) --clobber --repo "$env:GITHUB_REPOSITORY"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
