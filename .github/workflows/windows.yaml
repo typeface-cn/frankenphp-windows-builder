@@ -709,7 +709,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: frankenphp-windows-php${{ env.PHP_VERSION_WANT }}-x86_64
+          # 用解析后的真实版本号（php_version=latest 时解析出来是 8.5.x），不要用输入原值 latest
+          name: frankenphp-windows-php${{ env.PHP_VERSION_RESOLVED }}-x86_64
           path: ${{ env.DIST }}
           if-no-files-found: error
           retention-days: 14
@@ -725,6 +726,8 @@ jobs:
             gh release create "$env:RELEASE_TAG" --repo "${{ github.repository }}" `
               --title "$env:RELEASE_TAG" --notes "FrankenPHP $env:FRANKENPHP_REF built (Windows x64)"
           }
-          gh release upload "$env:RELEASE_TAG" "$env:ZIP_PATH" --repo "${{ github.repository }}" --clobber
+          # 资产名同样用解析后的版本号，避免 php_version=latest 时上传成 ...-phplatest-....zip
+          $asset = "frankenphp-windows-php$env:PHP_VERSION_RESOLVED-x86_64.zip"
+          Copy-Item "$env:ZIP_PATH" (Join-Path $env:TEMP $asset) -Force
+          gh release upload "$env:RELEASE_TAG" (Join-Path $env:TEMP $asset) --repo "${{ github.repository }}" --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-#（注：内容由AI生成）
