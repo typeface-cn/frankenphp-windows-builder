@@ -59,6 +59,12 @@
 #   v5.2.0 要求 PHP >= 7.0，自带 php74_shim.h 补齐 7.4 缺的 ZEND_TRY_ASSIGN_* 宏；
 #   config.w32 用 /DZEND_ENABLE_STATIC_TSRMLS_CACHE=1（php_apc.c 有 ZEND_TSRMLS_CACHE_DEFINE），ZTS 下正常。
 #   构建期做 php_apcu.dll 存在性硬校验 + extension 加载与 apcu_store/fetch 实测，打包期再验一次。
+#
+# r27：修 r25 引入的 Go 补丁语法错误。PowerShell 把 @() 数组里的 `$gtab + '...' + '"..."'` 拼接
+#   拆成了多个独立数组元素，导致 globalLogger.LogAttrs(...) 被切成 3 行，go build 报
+#   "frankenphp.go:416:65: missing ',' before newline in argument list"（r26 日志）。
+#   改成每个元素都是单个单引号字符串（缩进用空格，Go 不在意缩进），并在补丁步骤末尾用
+#   gofmt -e -l 当场验 Go 语法，坏补丁不再拖到 go build 才暴露。
 #   * 发行包内容对齐官方 zip：只放 php.exe/php7ts.dll/php-win.exe/phpdbg.exe/php7phpdbg.dll/php7embed.lib/ext\*.dll/
 #     frankenphp.exe/dev\php7ts.lib/说明文件，
 #     第三方 dll 由 dumpbin 导入表推导（不整目录搬运 deps\bin，因此没有 pdb/exp/res/def、命令行工具、
@@ -139,7 +145,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74new.yaml rev r26 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned"
+          Write-Host "windows-php74new.yaml rev r27 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -894,24 +900,32 @@ jobs:
           # worker 的优雅重启/退出路径会走错分支；默认强制经典模式（只不启用，C 层代码仍编进 exe）。
           # 想试 worker 模式把 php74_classic_only 输入设为 false。
           if ($env:PHP74_CLASSIC_ONLY -ne 'false') {
-            $gtab = "`t"
-            $oldInit = 'fallback := registerServers(opt.servers)'
-            if (-not $go.Contains($oldInit)) { throw "anchor not found in frankenphp.go: Init()" }
-            $newInit = @(
-              'fallback := registerServers(opt.servers)',
-              '',
-              $gtab + '// patched: PHP 7.4 has no Zend\GracefulExit / Zend\UnwindExit, worker mode cannot restart gracefully',
-              $gtab + 'if len(opt.workers) > 0 {',
-              $gtab + $gtab + 'if globalLogger.Enabled(globalCtx, slog.LevelWarn) {',
-              $gtab + $gtab + $gtab + 'globalLogger.LogAttrs(globalCtx, slog.LevelWarn, ' + '"PHP 7.4: worker mode disabled (unsupported), classic mode only"' + ')',
-              $gtab + $gtab + '}',
-              $gtab + $gtab + 'opt.workers = nil',
-              $gtab + '}'
-            ) -join $gnl
+          $oldInit = 'fallback := registerServers(opt.servers)'
+          if (-not $go.Contains($oldInit)) { throw "anchor not found in frankenphp.go: Init()" }
+          # 每个元素必须是「单个字符串」：PowerShell 会把 @() 里 `$x + 'a' + 'b'` 这类拼接拆成多个
+          # 数组元素（r26 就因此把 LogAttrs 那行切成 3 行，Go 报 missing ',' before newline）。
+          # 缩进用空格即可，Go 不在意缩进；内部双引号在单引号字符串里无需转义。
+          $newInit = @(
+            'fallback := registerServers(opt.servers)',
+            '',
+            '    // patched: PHP 7.4 has no Zend\GracefulExit / Zend\UnwindExit, worker mode cannot restart gracefully',
+            '    if len(opt.workers) > 0 {',
+            '        if globalLogger.Enabled(globalCtx, slog.LevelWarn) {',
+            '            globalLogger.LogAttrs(globalCtx, slog.LevelWarn, "PHP 7.4: worker mode disabled (unsupported), classic mode only")',
+            '        }',
+            '        opt.workers = nil',
+            '    }'
+          ) -join $gnl
             $go = $go.Replace($oldInit, $newInit)
           }
           [System.IO.File]::WriteAllText($fg, $go)
-          Write-Host "patched frankenphp.go: version guard >= 7.4; classic-only = $($env:PHP74_CLASSIC_ONLY -ne 'false')"
+          Write-Output "patched frankenphp.go: version guard >= 7.4; classic-only = $($env:PHP74_CLASSIC_ONLY -ne 'false')"
+
+          # 补丁完当场验 Go 语法：setup-go 已装 gofmt，坏文件会 exit 2 并在 stderr 给出 行:列。
+          # 这样再出现 r26 那种拼接被拆行的问题，会在本步骤直接失败，而不是拖到 go build 才报。
+          $gofmtOut = & gofmt -e -l $fg 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "frankenphp.go 补丁后有 Go 语法错误: $gofmtOut" }
+          Write-Output "frankenphp.go gofmt -e -l: 语法 OK"
 
           # 自证：把补丁后的关键行打进日志
           Select-String -Path $c -Pattern 'frankenphp_php74_compat.h|FRANKENPHP_AUTOGLOBAL_|zend_stream_open\(' |
