@@ -9,7 +9,8 @@
 #   2b) 补 PHP2Shell（CVE-2026-109618/109619）：Debian 没给 7.4 回补，用 PHP 官方 EOL 分支的最小源码回补
 #   3) 下载 php-sdk 的 vc15 x64 构建依赖（36 个包，解压成 deps\{include,lib,bin}）
 #   4) 用 MSVC（优先 v141 / vc15）buildconf + configure + nmake 编出 php7ts.dll / php7embed.lib / php.exe /
-#      ext\*.dll（官方 7.4 包那 40 个扩展一个不少，另带 phpdbg.exe / php7phpdbg.dll）
+#      ext\*.dll（官方 7.4 包那 40 个扩展一个不少，另加 APCu PECL 源码编出的 php_apcu.dll，
+#      还带 phpdbg.exe / php7phpdbg.dll）
 #   5) frankenphp 用 clang 链接这份“自家编的 PHP”，最后组装 + 打包（包内容对齐官方 zip）
 #
 # 与 8.x 版的差别（都是 7.4 特有，下面各步骤已处理）：
@@ -33,6 +34,12 @@
 #   * zend_array_release / zend_hash_release → 与 8.0 实现一致：refcount>1 减引用，否则 destroy
 #   * arginfo 里 WITH_DEFAULT_VALUE / TYPE_MASK 的默认值与联合类型信息会丢掉（只影响反射展示，不影响调用）
 #
+# 运行时（r25）：v1.14.3 的 Go 层 Init() 会调 checkPHPConfig() 硬性拒绝 PHP < 8.2，报
+#   "FrankenPHP is only compatible with PHP 8.2+"（CLI 路径不经过 Init，所以 version / php-cli 能跑而服务器起不来）。
+#   补丁步骤把守卫放宽到 7.4；由于 7.4 没有 Zend\GracefulExit / Zend\UnwindExit（compat 头里恒 false），
+#   worker 的优雅退出/重启路径走不通，默认用 php74_classic_only=true 在 Init() 里丢弃 worker 配置，只跑经典模式。
+#   C 层的 worker 代码仍会编进 exe，只是永不启用；想试 worker 把该输入设为 false。
+#
 # 安全（r8）：PHP 7.4 已于 2022-11-28 EOL，上游 php-src 的 PHP-7.4 分支停在 2022-10-31，没有 7.4.34，
 # 官方永远不会再为 7.4 发补丁 —— 所以这里用 Debian bullseye LTS 维护到 2026 年的 backport 补丁集重新编译：
 #   * 补丁来源：php7.4_7.4.33-1+deb11u12.debian.tar.xz（archive.debian.org），基线与我们的 7.4.33 完全一致；
@@ -43,7 +50,15 @@
 #     （commit 712e60f9edfd，见 “Backport PHP2Shell” 一步；它的 rfc1867 段与 Debian 加固冲突，已手工移植）；
 #   * CGI 专属的 CVE-2024-4577/-8925/-8926/-8927 不在补丁里（我们根本不发布 php-cgi.exe）；
 #   * 仍然存在的残余风险（OpenSSL 1.1.1s、未编入的扩展、2026-08 之后的新 CVE）写进包内 SECURITY-NOTES.txt；
-#   * 发行包 = 官方 40 个扩展 + phpdbg 全套 + 强化 php.ini；只不编 php-cgi.exe（CVE-2024-4577 那一类）和 Apache SAPI。
+#   * 发行包 = 官方 40 个扩展 + php_apcu.dll + phpdbg 全套 + 强化 php.ini；只不编 php-cgi.exe（CVE-2024-4577 那一类）和 Apache SAPI。
+#
+# APCu（r26）：官方 7.4 zip 里没有 PECL 扩展，这里额外编一个当前最新版（默认 5.2.0，可用 apcu_version 覆盖）。
+#   从 pecl.php.net 拉源码 tgz 放进 php-src\ext\apcu，buildconf.js 的 find_config_w32("ext") 自动扫到
+#   config.w32，configure --enable-apcu=shared 生成 php_apcu.dll（config.w32 传 PHP_APCU_SHARED）。
+#   与 php7ts.dll 同一次 nmake、同一工具集/CRT/ZTS 配置，避免官方预编译 dll 的跨工具集混用。
+#   v5.2.0 要求 PHP >= 7.0，自带 php74_shim.h 补齐 7.4 缺的 ZEND_TRY_ASSIGN_* 宏；
+#   config.w32 用 /DZEND_ENABLE_STATIC_TSRMLS_CACHE=1（php_apc.c 有 ZEND_TSRMLS_CACHE_DEFINE），ZTS 下正常。
+#   构建期做 php_apcu.dll 存在性硬校验 + extension 加载与 apcu_store/fetch 实测，打包期再验一次。
 #   * 发行包内容对齐官方 zip：只放 php.exe/php7ts.dll/php-win.exe/phpdbg.exe/php7phpdbg.dll/php7embed.lib/ext\*.dll/
 #     frankenphp.exe/dev\php7ts.lib/说明文件，
 #     第三方 dll 由 dumpbin 导入表推导（不整目录搬运 deps\bin，因此没有 pdb/exp/res/def、命令行工具、
@@ -66,6 +81,14 @@ on:
         description: "可选：构建完成后上传到本仓库的某个 Release tag（留空则只产出 artifact）"
         type: string
         default: ""
+      php74_classic_only:
+        description: "true=只跑经典模式（禁用 worker，7.4 缺 GracefulExit/UnwindExit），false=保留 worker 模式试跑"
+        type: string
+        default: "true"
+      apcu_version:
+        description: "APCu 版本（PECL 发布号，源码编译进 ext\\php_apcu.dll）"
+        type: string
+        default: "5.2.0"
   push:
     tags:
       - "v*.*.*"
@@ -100,6 +123,10 @@ env:
   FRANKENPHP_REF: ${{ inputs.frankenphp_ref || 'v1.14.2' }}
   PHP_VERSION_WANT: ${{ inputs.php_version || '7.4.33' }}
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+  PHP74_CLASSIC_ONLY: ${{ inputs.php74_classic_only || 'true' }}
+  # APCu：PECL 最新稳定版，源码塞进 php-src\ext\apcu 后由 --enable-apcu=shared 一起编，
+  # 不用官方预编译 dll（那是 vc15 + 官方 php7ts.dll 的 ABI，跨工具集混用不受支持）
+  APCU_VERSION: ${{ inputs.apcu_version || '5.2.0' }}
   DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ inputs.php_version || '7.4.33' }}-x86_64
 
 jobs:
@@ -112,7 +139,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74new.yaml rev r24 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check"
+          Write-Host "windows-php74new.yaml rev r26 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -282,6 +309,42 @@ jobs:
           Write-Host "php-src: $src"
           Select-String -Path (Join-Path $src "main\php_version.h") -Pattern "PHP_VERSION " |
             ForEach-Object { Write-Host $_.Line.Trim() }
+
+      # APCu 是 PECL 扩展。不用官方预编译的 php_apcu.dll（那是 vc15 + 官方 php7ts.dll 的 ABI，
+      # 与本包自家编的 php7ts.dll 跨工具集混用不受支持），而是把 PECL 源码挂到 php-src\ext\apcu：
+      # buildconf.js 的 find_config_w32("ext") 会自动发现 config.w32，configure 加 --enable-apcu=shared
+      # 即可随 nmake 一起编出 php_apcu.dll（同一 MSVC 工具集 / CRT / ZTS 配置 / Debian 补丁后的头文件）。
+      - name: Fetch APCu source into php-src/ext/apcu
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = $env:APCU_VERSION
+          if ($v -notmatch '^\d+\.\d+\.\d+(RC\d+|beta\d+|alpha\d+)?$') { throw "APCu 版本格式不对: $v" }
+          $tgz = Join-Path $env:TEMP "apcu-$v.tgz"
+          Invoke-WebRequest -Uri "https://pecl.php.net/get/apcu-$v.tgz" -OutFile $tgz
+          $stage = Join-Path $env:TEMP "apcu-stage-$v"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          tar -xzf $tgz -C $stage
+          if ($LASTEXITCODE -ne 0) { throw "APCu 源码包解包失败" }
+          $root = Join-Path $stage "apcu-$v"
+          if (-not (Test-Path (Join-Path $root "config.w32"))) {
+            throw "APCu $v 包里没有 config.w32，无法用 PHP 的 win32 构建系统编译"
+          }
+          $dst = Join-Path $env:PHP_SRC "ext\apcu"
+          if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+          Copy-Item $root $dst -Recurse -Force
+          # config.w32 里 EXTENSION('apcu', apc_sources, PHP_APCU_SHARED, ...) → php_apcu.dll
+          foreach ($f in @("config.w32", "php_apc.c", "apc.c", "apc_cache.c", "apc_windows_srwlock_kernel.c",
+                           "apc_persist.c", "php74_shim.h", "apc_arginfo.h", "php_apc_arginfo.h",
+                           "php_apc_legacy_arginfo.h", "apc_iterator_arginfo.h", "apc_iterator_legacy_arginfo.h")) {
+            if (-not (Test-Path (Join-Path $dst $f))) { throw "APCu 源码缺 $f（PECL 包结构变了？）" }
+          }
+          if (-not ((Get-Content (Join-Path $dst "config.w32") -Raw) -match "EXTENSION\('apcu'")) {
+            throw "APCu config.w32 里没有 EXTENSION('apcu')，产物名可能不再是 php_apcu.dll"
+          }
+          Write-Host "APCu $v 源码就位: $dst（buildconf 会自动扫到 ext\apcu\config.w32）"
+          "APCU_VERSION_RESOLVED=$v" >> $env:GITHUB_ENV
 
       # Debian bullseye 把 7.4.33 一直维护到 2026 年（最后一版 7.4.33-1+deb11u12），补丁正是针对
       # 这份 7.4.33 源码做的 —— 本地实测 115 条里跳过 1 条（0056），其余 114 条全部干净打上。
@@ -514,8 +577,9 @@ jobs:
           $h = Join-Path $repo "frankenphp.h"
           $t = Join-Path $repo "types.c"
           $ai = Join-Path $repo "frankenphp_arginfo.h"
+          $fg = Join-Path $repo "frankenphp.go"
           $compat = Join-Path $repo "frankenphp_php74_compat.h"
-          foreach ($f in @($c, $h, $t, $ai)) { if (-not (Test-Path $f)) { throw "not found: $f" } }
+          foreach ($f in @($c, $h, $t, $ai, $fg)) { if (-not (Test-Path $f)) { throw "not found: $f" } }
 
           $ct = [System.IO.File]::ReadAllText($c)
           if ($ct.Contains('frankenphp_php74_compat.h')) {
@@ -808,8 +872,46 @@ jobs:
               ''
             ) -join "`n"
             [System.IO.File]::WriteAllText($tg, $gt + $helper)
-            Write-Host "patched types.go: Bool(persistent) -> php74PersistentFlag(persistent)"
+            Write-Output "patched types.go: Bool(persistent) -> php74PersistentFlag(persistent)"
           }
+
+          # ---------- 6) frankenphp.go：Go 层的 PHP 版本守卫 ----------
+          # v1.14.3 的 Init() 调 checkPHPConfig()，硬性拒绝 8.2 以下并返回
+          # ErrInvalidPHPVersion("FrankenPHP is only compatible with PHP 8.2+")。
+          # 这就是 `frankenphp version` / `php-cli` 能跑（CLI 路径不经过 Init），
+          # 但一启动服务器就报 "only compatible with PHP 8.x+" 的原因。
+          # C 层已按 7.4 补齐且编译链接通过、CLI 也能执行脚本，这里只把守卫放到 7.4。
+          $go = [System.IO.File]::ReadAllText($fg)
+          $gnl = if ($go.Contains("`r`n")) { "`r`n" } else { "`n" }
+          $oldGuard = 'if config.Version.MajorVersion < 8 || (config.Version.MajorVersion == 8 && config.Version.MinorVersion < 2) {'
+          $newGuard = 'if config.Version.MajorVersion < 7 || (config.Version.MajorVersion == 7 && config.Version.MinorVersion < 4) { /* patched: 7.4 build */'
+          if (-not $go.Contains($oldGuard)) { throw "anchor not found in frankenphp.go: version guard" }
+          $go = $go.Replace($oldGuard, $newGuard)
+          $go = $go.Replace('errors.New("FrankenPHP is only compatible with PHP 8.2+")',
+                            'errors.New("FrankenPHP is only compatible with PHP 7.4+ (patched 7.4 build)")')
+
+          # 7.4 没有 Zend\GracefulExit / Zend\UnwindExit（compat 头里两个判定恒 false），
+          # worker 的优雅重启/退出路径会走错分支；默认强制经典模式（只不启用，C 层代码仍编进 exe）。
+          # 想试 worker 模式把 php74_classic_only 输入设为 false。
+          if ($env:PHP74_CLASSIC_ONLY -ne 'false') {
+            $gtab = "`t"
+            $oldInit = 'fallback := registerServers(opt.servers)'
+            if (-not $go.Contains($oldInit)) { throw "anchor not found in frankenphp.go: Init()" }
+            $newInit = @(
+              'fallback := registerServers(opt.servers)',
+              '',
+              $gtab + '// patched: PHP 7.4 has no Zend\GracefulExit / Zend\UnwindExit, worker mode cannot restart gracefully',
+              $gtab + 'if len(opt.workers) > 0 {',
+              $gtab + $gtab + 'if globalLogger.Enabled(globalCtx, slog.LevelWarn) {',
+              $gtab + $gtab + $gtab + 'globalLogger.LogAttrs(globalCtx, slog.LevelWarn, ' + '"PHP 7.4: worker mode disabled (unsupported), classic mode only"' + ')',
+              $gtab + $gtab + '}',
+              $gtab + $gtab + 'opt.workers = nil',
+              $gtab + '}'
+            ) -join $gnl
+            $go = $go.Replace($oldInit, $newInit)
+          }
+          [System.IO.File]::WriteAllText($fg, $go)
+          Write-Host "patched frankenphp.go: version guard >= 7.4; classic-only = $($env:PHP74_CLASSIC_ONLY -ne 'false')"
 
           # 自证：把补丁后的关键行打进日志
           Select-String -Path $c -Pattern 'frankenphp_php74_compat.h|FRANKENPHP_AUTOGLOBAL_|zend_stream_open\(' |
@@ -820,16 +922,21 @@ jobs:
             ForEach-Object { Write-Host ("  types.c:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
           Select-String -Path $tg -Pattern 'php74PersistentFlag' |
             ForEach-Object { Write-Host ("  types.go:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
+          Select-String -Path $fg -Pattern 'config.Version.MajorVersion|opt.workers = nil|patched 7.4 build' |
+            ForEach-Object { Write-Host ("  frankenphp.go:{0}: {1}" -f $_.LineNumber, $_.Line.Trim()) }
 
-          # 收尾自证：6 处改写必须都还在（源码一改版就会在这里炸，而不是拖到编译阶段才报奇怪的错）
+          # 收尾自证：改写必须都还在（源码一改版就会在这里炸，而不是拖到编译阶段才报奇怪的错）
           $must = @(
             @($c, 'frankenphp_php74_compat.h'),
             @($compat, '#define zend_array_release'),
             @($h, 'typedef zend_bool frankenphp_atomic_bool'),
             @($h, 'PHP_MODULE_STARTUP_EXTRA_ARG'),
             @($t, 'arData[index].val'),
-            @($tg, 'php74PersistentFlag')
+            @($tg, 'php74PersistentFlag'),
+            @($fg, 'config.Version.MajorVersion < 7'),
+            @($fg, 'PHP 7.4+ (patched 7.4 build)')
           )
+          if ($env:PHP74_CLASSIC_ONLY -ne 'false') { $must += ,@($fg, 'opt.workers = nil') }
           $bad = @($must | Where-Object { -not ((Get-Content $_[0] -Raw).Contains($_[1])) })
           if ($bad.Count -gt 0) {
             $bad | ForEach-Object { Write-Host "::error::没命中: $($_[0]) <- $($_[1])" }
@@ -1065,7 +1172,10 @@ jobs:
               "--enable-shmop=shared", "--with-snmp=shared", "--enable-soap=shared",
               "--enable-sockets=shared", "--with-sodium=shared", "--with-sqlite3=shared",
               "--enable-sysvshm=shared", "--with-tidy=shared", "--with-xsl=shared",
-              "--with-xmlrpc=shared", "--enable-zend-test=shared", "--with-mysqli=shared"
+              "--with-xmlrpc=shared", "--enable-zend-test=shared", "--with-mysqli=shared",
+              # 额外的 PECL 扩展：源码在 ext\apcu，config.w32 用 PHP_APCU_SHARED → php_apcu.dll
+              # （v5.2.0 官方支持 PHP >= 7.0，自带 php74_shim.h 补齐 7.4 缺的 ZEND_TRY_ASSIGN_* 宏）
+              "--enable-apcu=shared"
             ) -join " "
             Write-Host "configure $cfgArgs"
             & cmd /c "configure.bat $cfgArgs" 2>&1 | ForEach-Object { Write-Host $_ }
@@ -1140,6 +1250,14 @@ jobs:
             Write-Host ("扩展齐了: {0}/{1}（全部来自本次源码构建）" -f $want40.Count, $want40.Count)
             "PHP_EXT_MISSING=" >> $env:GITHUB_ENV
           }
+          # 额外的 PECL 扩展必须真的产出：configure 没识别到 ext\apcu\config.w32 时不会报错，
+          # nmake 也不会失败，只是日志里少一行 "Enabling extension ext\apcu [shared]"。
+          $apcuDll = Join-Path $extDir "php_apcu.dll"
+          if (-not (Test-Path $apcuDll)) {
+            throw "php_apcu.dll 没编出来（看 configure 日志里有没有 'Enabling extension ext\apcu [shared]'）"
+          }
+          Write-Host ("APCu dll: {0:N1} KB (APCu {1})" -f ((Get-Item $apcuDll).Length / 1KB), $env:APCU_VERSION)
+
           $extra = @($extDlls | Where-Object { $want40 -notcontains $_.Name })
           if ($extra.Count -gt 0) { Write-Host ("额外编出的扩展（官方包里没有，也一并带上）: " + (($extra | ForEach-Object { $_.Name }) -join ", ")) }
           foreach ($want in @("php_curl.dll", "php_openssl.dll", "php_mbstring.dll", "php_gd2.dll", "php_intl.dll", "php_opcache.dll", "php_oci8_12c.dll")) {
@@ -1153,6 +1271,13 @@ jobs:
           & (Join-Path $out "php.exe") -n -v
           if ($LASTEXITCODE -ne 0) { throw "自家编的 php.exe 跑不起来" }
           & (Join-Path $out "php.exe") -n -r "echo 'patched PHP ', PHP_VERSION, ' OK', PHP_EOL;"
+
+          # APCu 真机验证：光有 dll 不够，链接/符号/TSRMLS 缓存的问题要加载并跑一次 store/fetch 才暴露
+          $apcuProbe = & (Join-Path $out "php.exe") -n -d "extension_dir=$extDir" -d "extension=php_apcu.dll" -d "apc.enable_cli=1" -r "echo 'APCu ', phpversion('apcu'), ' ', (apcu_store('__build_probe__', 'ok') && apcu_fetch('__build_probe__') === 'ok' ? 'store/fetch OK' : 'store/fetch FAIL'), PHP_EOL;" 2>&1
+          Write-Host "apcu probe: $apcuProbe"
+          if ($LASTEXITCODE -ne 0 -or "$apcuProbe" -notmatch 'store/fetch OK') {
+            throw "php_apcu.dll 加载或读写失败: $apcuProbe"
+          }
 
           # 注意：php-win.exe 不是 nmake 的独立目标 —— 它是 SAPI("cli_win32") 的产物，
           # 只有 configure 时带 --enable-cli-win32 才会随 all 一起编出来（上面已经打开）。
@@ -1340,6 +1465,39 @@ jobs:
           & $exe php-cli -n -r "echo 'PHP ' . PHP_VERSION . ' OK', PHP_EOL;"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # 真实 HTTP 冒烟：version / php-cli 不走 Init()，只有起服务器才会触发 Go 层的
+          # checkPHPConfig()。这里验证 7.4 放行后经典模式的完整请求循环（不是只编过/CLI 能跑）。
+          $root = Join-Path $env:TEMP "frankenphp-smoke"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $root "index.php"), '<?php echo "classic-ok-" . PHP_VERSION;')
+          $port = Get-Random -Minimum 20000 -Maximum 40000
+          $outLog = Join-Path $env:TEMP "frankenphp-smoke.out"
+          $errLog = Join-Path $env:TEMP "frankenphp-smoke.err"
+          $proc = Start-Process -FilePath $exe -PassThru `
+            -ArgumentList @('php-server', '--root', $root, '--listen', "127.0.0.1:$port") `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $ok = $false
+          $body = ''
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 500
+              if ($proc.HasExited) { break }
+              try {
+                $res = Invoke-WebRequest -Uri "http://127.0.0.1:$port/index.php" -TimeoutSec 3
+                $body = $res.Content
+                if ($res.StatusCode -eq 200 -and $body -match '^classic-ok-7\.4\.33') { $ok = $true; break }
+              } catch { }
+            }
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+          if (-not $ok) {
+            Get-Content $outLog -ErrorAction SilentlyContinue | Select-Object -Last 30 | ForEach-Object { Write-Host "  server: $_" }
+            Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -Last 30 | ForEach-Object { Write-Host "  server-err: $_" }
+            throw "经典模式 HTTP 冒烟失败：Init() 可能仍拒绝 PHP 7.4，或 7.4 的请求循环不兼容"
+          }
+          Write-Host "classic mode HTTP smoke OK: $body"
+
       - name: Assemble distribution
         shell: pwsh
         run: |
@@ -1459,7 +1617,7 @@ jobs:
             "Build time: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC",
             "PHP version: $env:PHP_VERSION_RESOLVED (Thread Safe, x86_64)",
             "Source: php-7.4.33.tar.gz + Debian 7.4.33-1+deb11u12 ($env:PHP_PATCH_COUNT patches, $env:PHP_PATCH_CVE_COUNT CVE) + PHP2Shell $env:PHP_P2S_COMMIT",
-            "Extensions: 40 shared dlls (official 7.4 set, incl. opcache), php7embed.lib at root, see php.ini",
+            "Extensions: 41 shared dlls (official 7.4 set incl. opcache + php_apcu.dll / APCu $env:APCU_VERSION_RESOLVED built from PECL source), php7embed.lib at root, see php.ini",
             "Runtime: FrankenPHP $env:FRANKENPHP_REF, Windows x86_64"
           )
           [System.IO.File]::WriteAllText((Join-Path $dist "snapshot.txt"), (($snapshot -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
@@ -1486,7 +1644,7 @@ jobs:
           }
 
           # 3) 关键文件校验（7.4 的库名是 php7ts；php.ini 由下一步生成，这里只要求运行必需的几个）
-          foreach ($f in @("frankenphp.exe", "php7ts.dll", "php.exe", "php7embed.lib", "ext\php_curl.dll", "dev\php7ts.lib")) {
+          foreach ($f in @("frankenphp.exe", "php7ts.dll", "php.exe", "php7embed.lib", "ext\php_curl.dll", "ext\php_apcu.dll", "dev\php7ts.lib")) {
             if (-not (Test-Path (Join-Path $dist $f))) { throw "missing in dist: $f" }
           }
 
@@ -1512,7 +1670,8 @@ jobs:
           $dist = $env:DIST
 
           # ---------- 1) 删除 FrankenPHP 用不到的组件 ----------
-          #  除了 CGI / Apache 两个 SAPI，官方包里的东西一件不少（40 个扩展全在）。
+          #  除了 CGI / Apache 两个 SAPI，官方包里的东西一件不少（40 个扩展全在），
+          #  另加一个由 PECL 源码一起编出来的 php_apcu.dll（第 41 个）。
           $obsolete = @(
             "php-cgi.exe",                         # CGI SAPI：CVE-2024-4577 / -8925 / -8926 / -8927 全在这一支
             "php7apache2_4.dll",                   # Apache SAPI（本包用 FrankenPHP，不提供 mod_php）
@@ -1588,6 +1747,7 @@ jobs:
             'extension=php_sodium.dll',
             'extension=php_soap.dll',
             'extension=php_sockets.dll',
+            'extension=php_apcu.dll',
             'zend_extension=php_opcache.dll',
             '',
             '; 包里另外还有这些扩展 dll（跟官方包一致），按需打开；默认关掉是因为它们要么需要',
@@ -1641,6 +1801,14 @@ jobs:
             'opcache.revalidate_freq = 2',
             'opcache.jit = off',
             '',
+            '[apcu]',
+            '; php_apcu.dll 由 PECL 源码随 php7ts.dll 一起编出，不是官方预编译 dll',
+            'apc.enabled = 1',
+            'apc.enable_cli = 0',
+            'apc.shm_size = 32M',
+            'apc.ttl = 0',
+            'apc.user_ttl = 0',
+            '',
             '[Phar]',
             'phar.readonly = On',
             'phar.require_hash = On',
@@ -1683,7 +1851,9 @@ jobs:
             '   curl dba enchant exif ffi fileinfo ftp gd2 gettext gmp imap intl ldap mbstring mysqli',
             '   oci8_12c odbc opcache openssl pdo_firebird pdo_mysql pdo_oci pdo_odbc pdo_pgsql',
             '   pdo_sqlite pgsql phpdbg_webhelper shmop snmp soap sockets sodium sqlite3 sysvshm tidy',
-            '   xmlrpc xsl zend_test）全部编出来，另带 php.exe / php-win.exe / phpdbg.exe / php7phpdbg.dll，',
+            '   xmlrpc xsl zend_test）全部编出来，另外多一个 php_apcu.dll（APCu，PECL 源码放入',
+            '   php-src/ext/apcu 后用 --enable-apcu=shared 与 php7ts.dll 同一工具集一起编，不是官方预编译 dll），',
+            '   另带 php.exe / php-win.exe / phpdbg.exe / php7phpdbg.dll，',
             '   以及根目录的 php7embed.lib 与 dev\php7ts.lib（与官方 zip 的两个导入库位置一致）。',
             '   php.ini 只默认加载常用的一批；com_dotnet / oci8 / pdo_oci / pdo_firebird / odbc /',
             '   ffi / dba / imap / ldap / snmp / enchant / tidy / xsl / xmlrpc 等在 php.ini 里注释掉了，',
@@ -1705,9 +1875,10 @@ jobs:
             '     本包就停在 7.4.33-1+deb11u12 这个补丁基线；',
             '   - 打包进来的 OpenSSL 是 deps 里唯一的 1.1.1s（1.1.1 系列 2023-09 已 EOL），',
             '     php_openssl 底下那一层仍然是旧的；',
-            '   - 本包编了官方那 40 个扩展，但 PHP 8 才有的扩展和 PECL 扩展都没有；',
-            '     其中 dba 只开放了 cdb/flatfile/inifile/qdbm/lmdb 五种 handler（没有 Berkeley DB），',
-            '     另外 PECL 扩展（redis / imagick / xdebug 等）和 PHP 8 以后才有的扩展都没有；',
+            '   - 本包编了官方那 40 个扩展 + APCu（唯一额外编入的 PECL 扩展），但 PHP 8 才有的',
+            '     扩展和其余 PECL 扩展都没有；其中 dba 只开放了 cdb/flatfile/inifile/qdbm/lmdb',
+            '     五种 handler（没有 Berkeley DB），PECL 扩展（redis / imagick / xdebug 等）',
+            '     和 PHP 8 以后才有的扩展都没有；',
             '   - PHP2Shell 的回补是上游的“最小缓解”，不是 8.2+ 那种引擎重构版，',
             '     只覆盖这两个 CVE 的已知触发路径；',
             '   - 应用层漏洞（unserialize / phar / XML 用错）不会被 PHP 自身补丁覆盖。',
@@ -1727,7 +1898,7 @@ jobs:
           foreach ($f in @("php-cgi.exe", "php7apache2_4.dll", "php.ini-development", "php.ini-production")) {
             if (Test-Path (Join-Path $dist $f)) { throw "packaging failed: $f 不该出现在包里" }
           }
-          foreach ($f in @("phpdbg.exe", "php7phpdbg.dll", "php7embed.lib", "dev\php7ts.lib", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_12c.dll")) {
+          foreach ($f in @("phpdbg.exe", "php7phpdbg.dll", "php7embed.lib", "dev\php7ts.lib", "ext\php_phpdbg_webhelper.dll", "ext\php_com_dotnet.dll", "ext\php_oci8_12c.dll", "ext\php_apcu.dll")) {
             if (-not (Test-Path (Join-Path $dist $f))) { throw "packaging failed: $f 缺失（官方包里有的组件）" }
           }
           $distExt = @(Get-ChildItem (Join-Path $dist "ext") -File -Filter *.dll)
@@ -1749,6 +1920,11 @@ jobs:
             $badExt = @($extOut | Where-Object { $_ -match 'Unable to load|Failed loading' })
             foreach ($b in $badExt) { Write-Host "::warning::extension load problem: $b" }
             Write-Host "loaded modules: $(($extOut | Where-Object { $_ -match '^[a-zA-Z0-9_]+$' }).Count)"
+            # php_apcu.dll 是本次新增的 PECL 扩展：必须真的出现在 php -m 里，且能 store/fetch
+            if (-not @($extOut | Where-Object { $_ -match '^apcu$' })) { throw "php.ini 的 extension=php_apcu.dll 没生效（php -m 里没有 apcu）" }
+            $apcuOut = & $phpExe -c $iniPath -d error_reporting=0 -d apc.enable_cli=1 -r "echo 'APCu ', phpversion('apcu'), ' ', (apcu_store('__dist_probe__', 'ok') && apcu_fetch('__dist_probe__') === 'ok' ? 'store/fetch OK' : 'store/fetch FAIL'), PHP_EOL;" 2>&1
+            Write-Host "apcu dist probe: $apcuOut"
+            if ($LASTEXITCODE -ne 0 -or "$apcuOut" -notmatch 'store/fetch OK') { throw "发行包里 php_apcu.dll 读写失败: $apcuOut" }
           } finally {
             Pop-Location
           }
