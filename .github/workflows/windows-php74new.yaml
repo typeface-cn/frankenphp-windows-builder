@@ -18,7 +18,8 @@
 #   1. 7.4 的库名是 php7ts.lib / php7embed.lib（8.x 是 php8ts/php8embed），链接参数因此写死 php7；
 #      构建依赖与编译器都停在 vc15（v141）这一档：官方 7.4 包就是 VS2017 15.9 的
 #      MSVC 19.16.27054 / 工具集 14.16.27023 编的。GitHub runner 只有 VS18（14.29/14.44/14.52），
-#      所以单独从微软 VS2017 15.9 频道的 4 个官方 vsix 精确组装 14.16.27023，SHA256 逐个硬校验，
+#      所以单独从微软 VS2017 15.9 频道的 5 个官方 vsix 精确组装 14.16.27023（含 1033\clui.dll
+#      语言资源，缺了 cl.exe 会报 C1510），SHA256 逐个硬校验，
 #      再按官方方式手设 PATH/INCLUDE/LIB（Windows SDK 10.0.26100.0），不用 VS18 的 vcvarsall。
 #      19.16.27054 编 7.4 的内联优化会触发 C1001，故带 /O2 /Ob0 /d2SSAOptimizer- 并去掉 Makefile
 #      里的 /d2FuncCache1（与官方 vc15 重建的规避一致）。_CL_ 只在 nmake 前设：configure 阶段设它会
@@ -152,7 +153,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74new.yaml rev r29 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.16.27054 (v141 / 14.16.27023, same toolset as official zip; SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step; r28: pin official vc15 compiler - assemble VS2017 15.9 v141 toolset 14.16.27023 (cl.exe 19.16.27054) from 4 SHA256-checked Microsoft vsix payloads, hand-set PATH/INCLUDE/LIB with SDK 10.0.26100.0 instead of VS18 vcvarsall (14.52), add /O2 /Ob0 /d2SSAOptimizer- via _CL_ and strip /d2FuncCache1 from Makefile to avoid the known VC15 C1001; official-zip backfill is now same-toolset ABI; r29: fix configure.js(3067,3) 'Object doesn't support property or method substr' - probe_binary(cl.exe) returned numeric 0 under v141; move _CL_ C1001 workaround from configure stage to just before nmake, add PHP74_CL_VERSION precise fallback in probe_binary and an explicit cl.exe probe smoke before configure"
+          Write-Host "windows-php74new.yaml rev r30 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.16.27054 (v141 / 14.16.27023, same toolset as official zip; SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step; r28: pin official vc15 compiler - assemble VS2017 15.9 v141 toolset 14.16.27023 (cl.exe 19.16.27054) from 4 SHA256-checked Microsoft vsix payloads, hand-set PATH/INCLUDE/LIB with SDK 10.0.26100.0 instead of VS18 vcvarsall (14.52), add /O2 /Ob0 /d2SSAOptimizer- via _CL_ and strip /d2FuncCache1 from Makefile to avoid the known VC15 C1001; official-zip backfill is now same-toolset ABI; r29: fix configure.js(3067,3) 'Object doesn't support property or method substr' - probe_binary(cl.exe) returned numeric 0 under v141; move _CL_ C1001 workaround from configure stage to just before nmake, add PHP74_CL_VERSION precise fallback in probe_binary and an explicit cl.exe probe smoke before configure; r30: root cause found by that smoke - fatal error C1510 Cannot load language resource clui.dll; add the 5th official vsix Microsoft.VisualCpp.Tools.HostX64.TargetX64.Resources.enu (SHA256-checked, 8 x 1033/*.ui.dll incl clui.dll/linkui.dll/nmakeui.dll), hard-check those resources and set VSLANG=1033"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -1102,11 +1103,14 @@ jobs:
       # 精确装官方 vc15 工具链：VS2017 15.9 (v141) / MSVC 19.16.27054 / 工具集 14.16.27023。
       # GitHub runner 只有 VS18（14.29/14.44/14.52），既没有 v141，也不能用 14.52 冒充官方 ABI。
       # 微软 VS2017 15.9.87 频道（https://aka.ms/vs/15/release/channel → VisualStudio.vsman）里
-      # v141 工具集由 4 个官方 payload 组成，拼起来正好是 VC\Tools\MSVC\14.16.27023：
+      # v141 工具集由 5 个官方 payload 组成，拼起来正好是 VC\Tools\MSVC\14.16.27023：
       #   Microsoft.VisualCpp.Tools.HostX64.TargetX64 (cl/link/nmake/lib + c1/c2.dll)
       #   Microsoft.VisualCpp.CRT.Headers             (include\)
       #   Microsoft.VisualCpp.CRT.x64.Desktop         (lib\x64 静态 CRT)
       #   Microsoft.VisualCpp.CRT.x64.Store           (lib\x64 的 msvcrt.lib / vcruntime.lib 等导入库)
+      #   ...Tools.HostX64.TargetX64.Resources.enu    (bin\Hostx64\x64\1033\clui.dll 等 8 个语言资源)
+      # 第 5 个不能省：少了 clui.dll，cl.exe 直接 fatal error C1510 Cannot load language
+      # resource clui.dll，configure 的 probe_binary 因此拿不到版本（r28/r29 的 substr 崩溃根源）。
       # 全部按清单里的 SHA256 硬校验；不跑 VS installer、不重启、不污染 runner 上的 VS18/clang。
       - name: Install MSVC 2017 v141 toolset (14.16.27023)
         shell: pwsh
@@ -1127,7 +1131,10 @@ jobs:
                url = 'https://download.visualstudio.microsoft.com/download/pr/540afcb9-22c7-4e2a-a139-405d1b7047fb/c71a55b328b47e044fc767dfbd4421aa/microsoft.visualcpp.crt.x64.desktop.vsix' },
             @{ n = 'microsoft.visualcpp.crt.x64.store.vsix';
                sha = '8e30f67f0118d3ed4c82b7a44657126574da3c7a53012b3a0ae400cc17cb69c1';
-               url = 'https://download.visualstudio.microsoft.com/download/pr/6c1bc354-dadb-4c15-8ac8-44beae63e096/f511b234f2023b58fb21d6df51c45969/microsoft.visualcpp.crt.x64.store.vsix' }
+               url = 'https://download.visualstudio.microsoft.com/download/pr/6c1bc354-dadb-4c15-8ac8-44beae63e096/f511b234f2023b58fb21d6df51c45969/microsoft.visualcpp.crt.x64.store.vsix' },
+            @{ n = 'Microsoft.VisualCpp.Tools.HostX64.TargetX64.Resources.enu.vsix';
+               sha = '819e75f154d5c2fb1e688425e39591340447c50eabfc56a49fdcfa401bb89b99';
+               url = 'https://download.visualstudio.microsoft.com/download/pr/4ec86bdf-e72c-4d25-97c1-ec39b9811b0d/819e75f154d5c2fb1e688425e39591340447c50eabfc56a49fdcfa401bb89b99/Microsoft.VisualCpp.Tools.HostX64.TargetX64.Resources.enu.vsix' }
           )
           foreach ($p in $pkgs) {
             $zip = Join-Path $cache ($p.n + '.zip')
@@ -1147,6 +1154,11 @@ jobs:
           foreach ($exe in @($cl, $link, $nmake)) { if (-not (Test-Path $exe)) { throw "工具集缺 $exe" } }
           if (-not (Test-Path (Join-Path $root "lib\x64\msvcrt.lib"))) { throw "工具集缺 lib\x64\msvcrt.lib" }
           if (-not (Test-Path (Join-Path $root "include\crtdefs.h"))) { throw "工具集缺 include\crtdefs.h" }
+          foreach ($ui in @("clui.dll", "linkui.dll", "nmakeui.dll")) {
+            $uiPath = Join-Path $root "bin\Hostx64\x64\1033\$ui"
+            if (-not (Test-Path $uiPath)) { throw "工具集缺 1033\$ui（v141 cl.exe 会报 C1510 Cannot load language resource）" }
+          }
+          Write-Host "语言资源就位: 1033\clui.dll / linkui.dll / nmakeui.dll 等（VSLANG=1033）"
           $clVer = (Get-Item $cl).VersionInfo.FileVersion
           if (-not $clVer) {
             # 有些环境 .NET 读不到 PE 版本资源，直接从二进制里取版本字符串兜底
@@ -1202,6 +1214,8 @@ jobs:
           $env:PHP_SDK_ARCH = "x64"
           $env:PHP_SDK_OS_ARCH = "x64"
           $env:PHP_SDK_VC_TOOLSET_VER = "14.16.27054"
+          # 让 v141 的 cl/link/nmake 明确去 1033\ 找语言资源（clui.dll 等），避免 C1510
+          $env:VSLANG = "1033"
           # VC15 19.16.27054 编 7.4 时内联优化会触发 C1001 内部编译器错误，官方 vc15 重建用的
           # 规避是 /O2 /Ob0 /d2SSAOptimizer-（由 cl.exe 从 _CL_ 自动并入命令行）。
           # 但 _CL_ 只在真正编译（nmake）时才设：configure 阶段设它会干扰 confutils.js 的
