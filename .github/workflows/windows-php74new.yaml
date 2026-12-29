@@ -8,14 +8,20 @@
 #   2) 打 Debian bullseye LTS 的 7.4.33-1+deb11u12 安全补丁（115 个里跳过 1 个与下面重复的，实打 114 个）
 #   2b) 补 PHP2Shell（CVE-2026-109618/109619）：Debian 没给 7.4 回补，用 PHP 官方 EOL 分支的最小源码回补
 #   3) 下载 php-sdk 的 vc15 x64 构建依赖（36 个包，解压成 deps\{include,lib,bin}）
-#   4) 用 MSVC（优先 v141 / vc15）buildconf + configure + nmake 编出 php7ts.dll / php7embed.lib / php.exe /
+#   4) 用官方 vc15 工具链（VS2017 15.9 / MSVC 19.16.27054 / 工具集 14.16.27023）
+#      buildconf + configure + nmake 编出 php7ts.dll / php7embed.lib / php.exe /
 #      ext\*.dll（官方 7.4 包那 40 个扩展一个不少，另加 APCu PECL 源码编出的 php_apcu.dll，
 #      还带 phpdbg.exe / php7phpdbg.dll）
 #   5) frankenphp 用 clang 链接这份“自家编的 PHP”，最后组装 + 打包（包内容对齐官方 zip）
 #
 # 与 8.x 版的差别（都是 7.4 特有，下面各步骤已处理）：
 #   1. 7.4 的库名是 php7ts.lib / php7embed.lib（8.x 是 php8ts/php8embed），链接参数因此写死 php7；
-#      构建依赖也停在 vc15（v141）这一档，官方 7.4 包就是这套工具链。
+#      构建依赖与编译器都停在 vc15（v141）这一档：官方 7.4 包就是 VS2017 15.9 的
+#      MSVC 19.16.27054 / 工具集 14.16.27023 编的。GitHub runner 只有 VS18（14.29/14.44/14.52），
+#      所以单独从微软 VS2017 15.9 频道的 4 个官方 vsix 精确组装 14.16.27023，SHA256 逐个硬校验，
+#      再按官方方式手设 PATH/INCLUDE/LIB（Windows SDK 10.0.26100.0），不用 VS18 的 vcvarsall。
+#      19.16.27054 编 7.4 的内联优化会触发 C1001，故带 /O2 /Ob0 /d2SSAOptimizer- 并去掉 Makefile
+#      里的 /d2FuncCache1（与官方 vc15 重建的规避一致）。
 #   2. 与 clang 的两处冲突（PHP 8.4 才修好）在 7.4 上同样存在：
 #        * zend_portability.h 只在非 clang 时 include <intrin.h>（7.4 没有 zend_call_stack.h，但一并补上更稳）
 #        * ZEND_FASTCALL 在 clang 下退化成空宏，而 php7ts.lib 里只有 vectorcall 修饰名（_emalloc@@8）
@@ -131,7 +137,7 @@ env:
   RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name || '') }}
   PHP74_CLASSIC_ONLY: ${{ inputs.php74_classic_only || 'true' }}
   # APCu：PECL 最新稳定版，源码塞进 php-src\ext\apcu 后由 --enable-apcu=shared 一起编，
-  # 不用官方预编译 dll（那是 vc15 + 官方 php7ts.dll 的 ABI，跨工具集混用不受支持）
+  # 不用官方预编译 dll（没带 Debian/PHP2Shell 补丁，也不是同一次 nmake 的产物）
   APCU_VERSION: ${{ inputs.apcu_version || '5.2.0' }}
   DIST: ${{ github.workspace }}\dist\frankenphp-windows-php${{ inputs.php_version || '7.4.33' }}-x86_64
 
@@ -145,7 +151,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74new.yaml rev r27 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.52 (SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step"
+          Write-Host "windows-php74new.yaml rev r28 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.16.27054 (v141 / 14.16.27023, same toolset as official zip; SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step; r28: pin official vc15 compiler - assemble VS2017 15.9 v141 toolset 14.16.27023 (cl.exe 19.16.27054) from 4 SHA256-checked Microsoft vsix payloads, hand-set PATH/INCLUDE/LIB with SDK 10.0.26100.0 instead of VS18 vcvarsall (14.52), add /O2 /Ob0 /d2SSAOptimizer- via _CL_ and strip /d2FuncCache1 from Makefile to avoid the known VC15 C1001; official-zip backfill is now same-toolset ABI"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -272,6 +278,8 @@ jobs:
           # "Object doesn't support property or method 'substr'"，configure 半途崩掉但
           # configure.bat 仍返回 0，结果是 Makefile 没生成（nmake 才报 U1064 MAKEFILE not found）。
           # link 与 cl 同属一个工具集、minor 号一致（cl 19.52 <-> link 14.52），探测失败时按 cl 推。
+          # r28 换回官方 v141 后 probe_binary(lnk) 正常返回 "14.16.27054"，这段兜底不会再被触发，
+          # 但保留不影响正常路径（只在 typeof ver != "string" 时介入）。
           $injectLines = @(
             'var ver = probe_binary(lnk);',
             "`t/* patched: link.exe 版本探测失败时按 cl 推算（cl 19.x <-> link 14.x，minor 相同） */",
@@ -316,8 +324,8 @@ jobs:
           Select-String -Path (Join-Path $src "main\php_version.h") -Pattern "PHP_VERSION " |
             ForEach-Object { Write-Host $_.Line.Trim() }
 
-      # APCu 是 PECL 扩展。不用官方预编译的 php_apcu.dll（那是 vc15 + 官方 php7ts.dll 的 ABI，
-      # 与本包自家编的 php7ts.dll 跨工具集混用不受支持），而是把 PECL 源码挂到 php-src\ext\apcu：
+      # APCu 是 PECL 扩展。不用官方预编译的 php_apcu.dll（没带 Debian/PHP2Shell 补丁，
+      # 也不是本包同一次 nmake 的产物），而是把 PECL 源码挂到 php-src\ext\apcu：
       # buildconf.js 的 find_config_w32("ext") 会自动发现 config.w32，configure 加 --enable-apcu=shared
       # 即可随 nmake 一起编出 php_apcu.dll（同一 MSVC 工具集 / CRT / ZTS 配置 / Debian 补丁后的头文件）。
       - name: Fetch APCu source into php-src/ext/apcu
@@ -1065,9 +1073,71 @@ jobs:
           Write-Host ("instant client: {0} 个头文件 -> {1}; oci.lib {2} 字节（msvc）-> {3}" -f `
             (Get-ChildItem $incDirs[0] -Filter *.h).Count, ($incDirs -join ", "), $msvcLib.Length, ($libDirs -join ", "))
 
+      # 精确装官方 vc15 工具链：VS2017 15.9 (v141) / MSVC 19.16.27054 / 工具集 14.16.27023。
+      # GitHub runner 只有 VS18（14.29/14.44/14.52），既没有 v141，也不能用 14.52 冒充官方 ABI。
+      # 微软 VS2017 15.9.87 频道（https://aka.ms/vs/15/release/channel → VisualStudio.vsman）里
+      # v141 工具集由 4 个官方 payload 组成，拼起来正好是 VC\Tools\MSVC\14.16.27023：
+      #   Microsoft.VisualCpp.Tools.HostX64.TargetX64 (cl/link/nmake/lib + c1/c2.dll)
+      #   Microsoft.VisualCpp.CRT.Headers             (include\)
+      #   Microsoft.VisualCpp.CRT.x64.Desktop         (lib\x64 静态 CRT)
+      #   Microsoft.VisualCpp.CRT.x64.Store           (lib\x64 的 msvcrt.lib / vcruntime.lib 等导入库)
+      # 全部按清单里的 SHA256 硬校验；不跑 VS installer、不重启、不污染 runner 上的 VS18/clang。
+      - name: Install MSVC 2017 v141 toolset (14.16.27023)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:GITHUB_WORKSPACE "toolchain\VC\Tools\MSVC\14.16.27023"
+          $cache = Join-Path $env:GITHUB_WORKSPACE "vsix-cache"
+          New-Item -ItemType Directory -Force -Path $root, $cache | Out-Null
+          $pkgs = @(
+            @{ n = 'Microsoft.VisualCpp.Tools.HostX64.TargetX64.vsix';
+               sha = '0aa9bb0f5696e3376575d6fa68fdeabe18e57f86c6ab68b23ec1e8668d8d0fe1';
+               url = 'https://download.visualstudio.microsoft.com/download/pr/4ec86bdf-e72c-4d25-97c1-ec39b9811b0d/0aa9bb0f5696e3376575d6fa68fdeabe18e57f86c6ab68b23ec1e8668d8d0fe1/Microsoft.VisualCpp.Tools.HostX64.TargetX64.vsix' },
+            @{ n = 'microsoft.visualcpp.crt.headers.vsix';
+               sha = '5aa335488aca59ed221acea56f47f1457711d44081fee3d7a97acfda9904a116';
+               url = 'https://download.visualstudio.microsoft.com/download/pr/3711d8f0-a82d-4a7e-a28d-aacdd736535a/425eafe779e747c4dc78821729b8073a/microsoft.visualcpp.crt.headers.vsix' },
+            @{ n = 'microsoft.visualcpp.crt.x64.desktop.vsix';
+               sha = '13de82b70972a1b72e9d7137b830b175a7e0056cd710c02c372b06be5a3f8b31';
+               url = 'https://download.visualstudio.microsoft.com/download/pr/540afcb9-22c7-4e2a-a139-405d1b7047fb/c71a55b328b47e044fc767dfbd4421aa/microsoft.visualcpp.crt.x64.desktop.vsix' },
+            @{ n = 'microsoft.visualcpp.crt.x64.store.vsix';
+               sha = '8e30f67f0118d3ed4c82b7a44657126574da3c7a53012b3a0ae400cc17cb69c1';
+               url = 'https://download.visualstudio.microsoft.com/download/pr/6c1bc354-dadb-4c15-8ac8-44beae63e096/f511b234f2023b58fb21d6df51c45969/microsoft.visualcpp.crt.x64.store.vsix' }
+          )
+          foreach ($p in $pkgs) {
+            $zip = Join-Path $cache ($p.n + '.zip')
+            if (-not (Test-Path $zip)) { Invoke-WebRequest -Uri $p.url -OutFile $zip }
+            $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne $p.sha) { throw "SHA256 不符: $($p.n) 期望 $($p.sha) 实得 $got" }
+            Write-Host ("vsix OK: {0} ({1} bytes, sha256 {2})" -f $p.n, (Get-Item $zip).Length, $got.Substring(0, 12))
+            $ex = Join-Path $cache ('ex_' + $p.n.Replace('.vsix', ''))
+            Expand-Archive -Path $zip -DestinationPath $ex -Force
+            $contents = Join-Path $ex "Contents\VC\Tools\MSVC\14.16.27023"
+            if (-not (Test-Path $contents)) { throw "$($p.n) 里没有 14.16.27023 工具集目录" }
+            Copy-Item (Join-Path $contents '*') $root -Recurse -Force
+          }
+          $cl = Join-Path $root "bin\Hostx64\x64\cl.exe"
+          $link = Join-Path $root "bin\Hostx64\x64\link.exe"
+          $nmake = Join-Path $root "bin\Hostx64\x64\nmake.exe"
+          foreach ($exe in @($cl, $link, $nmake)) { if (-not (Test-Path $exe)) { throw "工具集缺 $exe" } }
+          if (-not (Test-Path (Join-Path $root "lib\x64\msvcrt.lib"))) { throw "工具集缺 lib\x64\msvcrt.lib" }
+          if (-not (Test-Path (Join-Path $root "include\crtdefs.h"))) { throw "工具集缺 include\crtdefs.h" }
+          $clVer = (Get-Item $cl).VersionInfo.FileVersion
+          if (-not $clVer) {
+            # 有些环境 .NET 读不到 PE 版本资源，直接从二进制里取版本字符串兜底
+            $ascii = [Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($cl))
+            $m = [regex]::Match($ascii, '19\.\d{2}\.\d{5}\.\d+')
+            if ($m.Success) { $clVer = $m.Value }
+          }
+          if ($clVer -notmatch '^19\.16\.27054') {
+            throw "cl.exe 版本 '$clVer' 不是官方的 19.16.27054（v141 / vc15），不能用来编官方 ABI 的 PHP 7.4"
+          }
+          Write-Host "MSVC 2017 v141 工具集就位: cl.exe $clVer, toolset 14.16.27023, $((Get-ChildItem $root -Recurse -File).Count) 个文件"
+          "PHP74_VC_ROOT=$root" >> $env:GITHUB_ENV
+          "PHP74_CL_VERSION=$clVer" >> $env:GITHUB_ENV
+
       # 用 MSVC 编 PHP 7.4.33：php-src 自带 buildconf/configure，Windows 上不需要 php-sdk，
-      # 只要 deps 在 ..\deps、vcvarsall 进了环境。
-      # 工具集：优先 v141（vc15，与官方一致），runner 上没有就退到默认工具集（打 warning）。
+      # 只要 deps 在 ..\deps、编译器环境进了进程。这里按 PHP 官方 vc15 构建的方式手设
+      # PATH / INCLUDE / LIB，不用 vcvarsall（VS18 的 vcvarsall 只会挑 14.52 工具集）。
       - name: Build PHP 7.4.33 from source (MSVC)
         shell: pwsh
         run: |
@@ -1075,29 +1145,43 @@ jobs:
           $src = $env:PHP_SRC
           $deps = $env:PHP_DEPS
 
-          # ---- 找 VS 并进环境 ----
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (-not (Test-Path $vswhere)) { throw "vswhere.exe 不存在" }
-          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
-          if (-not $vsPath) { throw "找不到带 C++ 工具集的 Visual Studio" }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
-          $msvcRoot = Join-Path $vsPath "VC\Tools\MSVC"
-          Write-Host "VS: $vsPath"
-          Write-Host ("MSVC toolsets: " + ((Get-ChildItem $msvcRoot -Directory | ForEach-Object { $_.Name }) -join ", "))
+          # ---- 官方 vc15 工具链环境（VS2017 15.9 / MSVC 19.16.27054 / 14.16.27023） ----
+          $vcRoot = $env:PHP74_VC_ROOT
+          if (-not $vcRoot) { throw "PHP74_VC_ROOT 没设（Install MSVC 2017 v141 toolset 那步没跑？）" }
+          $vcBin = Join-Path $vcRoot "bin\Hostx64\x64"
+          $sdkRoot = "C:\Program Files (x86)\Windows Kits\10"
+          $sdkVer = "10.0.26100.0"
+          $clPath = Join-Path $vcBin "cl.exe"
+          if (-not (Test-Path $clPath)) { throw "cl.exe 不在 $vcBin" }
+          if (-not (Test-Path (Join-Path $sdkRoot "Include\$sdkVer\ucrt"))) { throw "Windows SDK $sdkVer 缺失" }
+          $clVer = $env:PHP74_CL_VERSION
+          if ($clVer -notmatch '^19\.16\.27054') { throw "PHP74_CL_VERSION='$clVer' 不是官方 19.16.27054" }
+          Write-Host "PHP 工具链: MSVC $clVer / v141 14.16.27023 (vc15，与官方 php-7.4.33-Win32-vc15-x64.zip 一致)"
+          Write-Host "Windows SDK: $sdkRoot $sdkVer"
 
-          $vcvarsVer = $null
-          $v141 = Get-ChildItem $msvcRoot -Directory | Where-Object { $_.Name -like "14.1*" } | Sort-Object Name | Select-Object -Last 1
-          if ($v141) { $vcvarsVer = $v141.Name.Substring(0, 5); Write-Host "使用 v141 工具集（$($v141.Name)）" }
-          else { Write-Host "::warning::runner 上没有 v141（vc15），退回默认工具集编 PHP 7.4，可能因 MSVC 版本差异报错" }
-
-          $vcvarsArgs = "x64"
-          if ($vcvarsVer) { $vcvarsArgs = "x64 -vcvars_ver=$vcvarsVer" }
-          # vcvarsall 只在 cmd 里有效，把它的环境变量导回 PowerShell
-          cmd /c "call `"$vcvars`" $vcvarsArgs >nul 2>&1 && set" | ForEach-Object {
-            if ($_ -match "^([^=]+)=(.*)$") { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-          }
-          if (-not (Get-Command nmake.exe -ErrorAction SilentlyContinue)) { throw "nmake 不在 PATH，vcvars 没生效" }
+          # 编译器 bin 必须在最前面，否则会命中 Git 的 MSYS link.exe
+          $env:PATH = "$vcBin;$(Join-Path $sdkRoot "bin\$sdkVer\x64");$env:PATH"
+          $env:INCLUDE = "$vcRoot\include;" +
+                         "$(Join-Path $sdkRoot "Include\$sdkVer\ucrt");" +
+                         "$(Join-Path $sdkRoot "Include\$sdkVer\shared");" +
+                         "$(Join-Path $sdkRoot "Include\$sdkVer\um");" +
+                         "$(Join-Path $sdkRoot "Include\$sdkVer\winrt")"
+          $env:LIB = "$vcRoot\lib\x64;" +
+                     "$(Join-Path $sdkRoot "Lib\$sdkVer\ucrt\x64");" +
+                     "$(Join-Path $sdkRoot "Lib\$sdkVer\um\x64")"
+          $env:VCToolsInstallDir = "$vcRoot\"
+          $env:WindowsSdkDir = "$sdkRoot\"
+          $env:WindowsSDKVersion = "$sdkVer\"
+          $env:PHP_SDK_VS = "vc15"
+          $env:PHP_SDK_ARCH = "x64"
+          $env:PHP_SDK_OS_ARCH = "x64"
+          $env:PHP_SDK_VC_TOOLSET_VER = "14.16.27054"
+          # VC15 19.16.27054 编 7.4 时内联优化会触发 C1001 内部编译器错误：
+          # 官方 vc15 重建用的规避是 /O2 /Ob0 /d2SSAOptimizer-（_CL_ 由 cl.exe 自动并入命令行）。
+          $env:_CL_ = "/d2SSAOptimizer- /O2 /Ob0"
+          Write-Host "_CL_ = $env:_CL_"
           Write-Host "cl: $((Get-Command cl.exe).Source)"
+          if (-not (Get-Command nmake.exe -ErrorAction SilentlyContinue)) { throw "nmake 不在 PATH" }
 
           # configure 还要 sed（PATH_PROG('sed') 是硬性 ERROR），Git for Windows 自带。
           # 注意：只能把 Git 的 usr\bin 追加到 PATH 末尾，绝不能放前面 ——
@@ -1199,6 +1283,18 @@ jobs:
               throw "configure 没有生成 Makefile（configure.js 中途报错，看上面第一条 JavaScript runtime error）"
             }
             Write-Host "Makefile 已生成: $((Get-Item (Join-Path $src 'Makefile')).Length) 字节"
+
+            # 7.4 的 confutils.js 在 VCVERS >= 1914 时往 CFLAGS 加 /d2FuncCache1；
+            # 19.16 (1916) 会命中，而它正是 C1001 的触发点之一。只改生成的 Makefile，不动 php-src。
+            $mkPath = Join-Path $src "Makefile"
+            $mk = [System.IO.File]::ReadAllText($mkPath)
+            $fcCount = ([regex]::Matches($mk, '/d2FuncCache1')).Count
+            if ($fcCount -gt 0) {
+              [System.IO.File]::WriteAllText($mkPath, $mk.Replace('/d2FuncCache1', ''))
+              Write-Host "Makefile: 去掉 $fcCount 处 /d2FuncCache1（VC15 19.16.27054 C1001 规避）"
+            } else {
+              Write-Host "Makefile: 无 /d2FuncCache1"
+            }
 
             & cmd /c "nmake /nologo" 2>&1 | ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) { throw "nmake 失败（exit $LASTEXITCODE）" }
@@ -1305,7 +1401,8 @@ jobs:
       # 兜底：nmake 没编出来的扩展，从官方 php-7.4.33-Win32-vc15-x64.zip 里取同名 dll 直接补上。
       # 只补缺的那几个、绝不整批替换 —— 官方 dll 是未打补丁的 7.4.33 代码（exif/gd/mbstring/intl 这些
       # CVE 修复就落在 ext/ 里，整批替换等于把补丁扔掉），而且它是 v141(vc15) + 官方 php7ts.dll 编的，
-      # 我们这份 php7ts.dll 是新工具集 + Debian 114 个补丁 + PHP2Shell 回补，跨工具集混用不受支持。
+      # 我们这份 php7ts.dll 是同一套 v141 工具集 + Debian 114 个补丁 + PHP2Shell 回补，
+      # ABI 与官方一致（r28 起不再跨工具集混用），但官方 dll 里没有那些安全补丁。
       # 所以补进来之后逐个做加载测试，结果写进包里的 MIXED-EXTENSIONS.txt，不假装它们和源码构建一样。
       - name: Backfill missing extensions from official build
         if: env.PHP_EXT_MISSING != ''
@@ -1641,8 +1738,8 @@ jobs:
             $mixed = @(
               '以下扩展 dll 不是本次源码构建产物，是从官方 php-7.4.33-Win32-vc15-x64.zip 取的同名文件。',
               '原因：nmake 没把对应扩展编出来（缺 deps 库/头文件），为了凑齐官方那 40 个扩展先补位。',
-              '风险：官方文件用 MSVC v141(vc15) + 官方 php7ts.dll 的 ABI 编译，本包 php7ts.dll 是较新工具集 +',
-              '      Debian 114 个安全补丁 + PHP2Shell 回补；跨工具集混用不受支持，且这些 dll 里没有 Debain 补丁',
+              '风险：官方文件与本包 php7ts.dll 同为 MSVC v141(vc15) 19.16.27054 工具集，ABI 一致；',
+              '      但这些 dll 里没有 Debian 114 个安全补丁 + PHP2Shell 回补',
               '      （exif/gd/mbstring/intl 等 CVE 修复就落在 ext/ 里）。一旦出问题先怀疑这里。',
               ''
             ) + ($env:PHP_BACKFILLED -split "; " | ForEach-Object { " - " + $_ })
