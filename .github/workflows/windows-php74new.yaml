@@ -21,7 +21,8 @@
 #      所以单独从微软 VS2017 15.9 频道的 4 个官方 vsix 精确组装 14.16.27023，SHA256 逐个硬校验，
 #      再按官方方式手设 PATH/INCLUDE/LIB（Windows SDK 10.0.26100.0），不用 VS18 的 vcvarsall。
 #      19.16.27054 编 7.4 的内联优化会触发 C1001，故带 /O2 /Ob0 /d2SSAOptimizer- 并去掉 Makefile
-#      里的 /d2FuncCache1（与官方 vc15 重建的规避一致）。
+#      里的 /d2FuncCache1（与官方 vc15 重建的规避一致）。_CL_ 只在 nmake 前设：configure 阶段设它会
+#      干扰 confutils.js 的 probe_binary 探 cl.exe 版本，导致 .substr 崩溃（r29 修）。
 #   2. 与 clang 的两处冲突（PHP 8.4 才修好）在 7.4 上同样存在：
 #        * zend_portability.h 只在非 clang 时 include <intrin.h>（7.4 没有 zend_call_stack.h，但一并补上更稳）
 #        * ZEND_FASTCALL 在 clang 下退化成空宏，而 php7ts.lib 里只有 vectorcall 修饰名（_emalloc@@8）
@@ -151,7 +152,7 @@ jobs:
       - name: Workflow revision
         shell: pwsh
         run: |
-          Write-Host "windows-php74new.yaml rev r28 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.16.27054 (v141 / 14.16.27023, same toolset as official zip; SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step; r28: pin official vc15 compiler - assemble VS2017 15.9 v141 toolset 14.16.27023 (cl.exe 19.16.27054) from 4 SHA256-checked Microsoft vsix payloads, hand-set PATH/INCLUDE/LIB with SDK 10.0.26100.0 instead of VS18 vcvarsall (14.52), add /O2 /Ob0 /d2SSAOptimizer- via _CL_ and strip /d2FuncCache1 from Makefile to avoid the known VC15 C1001; official-zip backfill is now same-toolset ABI"
+          Write-Host "windows-php74new.yaml rev r29 - SOURCE BUILD: php-7.4.33 + Debian u12 (skip 0056) + PHP2Shell 712e60f9edfd + vc15 deps + configure on MSVC 19.16.27054 (v141 / 14.16.27023, same toolset as official zip; SDK/bison/re2c checks neutralised, linker probe + REMOVE_TARGET Dictionary fix, pdo enabled, com_dotnet off, Makefile assertion, Debian 0019 include of php_config.h guarded for Windows, rfc1867 port carries should_save_hdr definition + prototype, Debian 0024 tm_gmtoff block guarded, Git usr-bin appended to PATH so MSVC link.exe wins, dist whitelisted, deps from dumpbin import tables, official doc files, all 40 official extensions + phpdbg/phpdbgs, php-win.exe via --enable-cli-win32, php7embed.lib at dist root, key-extension check + LASTEXITCODE reset in Build PHP, official-zip backfill for any extension nmake misses, frankenphp patch step ends with explicit exit 0) + shared extensions aligned with php.ini; r24: zend_array_release shim (v1.14.3 uses it instead of zend_hash_release) + compat-header API coverage check; r25: relax Go checkPHPConfig version guard to 7.4 (Init() used to reject PHP < 8.2 at runtime), classic-mode-only by default (php74_classic_only input), types.go log annotation cleanup; r26: APCu $env:APCU_VERSION built from PECL source into php-src/ext/apcu (--enable-apcu=shared), php_apcu.dll hard check + load/store probe, php.ini + notes aligned; r27: fix r25 Go patch - PowerShell @() split `$gtab + '...'` concatenations into separate array elements, breaking the LogAttrs line into 3 lines (missing ',' before newline in go build); use plain single-quoted strings + gofmt -e -l syntax gate in the patch step; r28: pin official vc15 compiler - assemble VS2017 15.9 v141 toolset 14.16.27023 (cl.exe 19.16.27054) from 4 SHA256-checked Microsoft vsix payloads, hand-set PATH/INCLUDE/LIB with SDK 10.0.26100.0 instead of VS18 vcvarsall (14.52), add /O2 /Ob0 /d2SSAOptimizer- via _CL_ and strip /d2FuncCache1 from Makefile to avoid the known VC15 C1001; official-zip backfill is now same-toolset ABI; r29: fix configure.js(3067,3) 'Object doesn't support property or method substr' - probe_binary(cl.exe) returned numeric 0 under v141; move _CL_ C1001 workaround from configure stage to just before nmake, add PHP74_CL_VERSION precise fallback in probe_binary and an explicit cl.exe probe smoke before configure"
 
       - name: Checkout FrankenPHP sources
         uses: actions/checkout@v4
@@ -316,6 +317,31 @@ jobs:
             Write-Host "confutils.js: REMOVE_TARGET 的 Dictionary 赋值改成 Remove/Add"
           } else {
             Write-Host "::warning::confutils.js 里没找到 REMOVE_TARGET 的 CFLAGS_PHP 赋值，跳过"
+          }
+
+          # r29: probe_binary() 用 WshShell.Exec + 只读 StdOut 探版本，官方 v141 的 cl.exe 在
+          # configure 阶段可能拿不到 banner → 返回数字 0 → toolset_get_compiler_version() 的
+          # probe_binary(PHP_CL).substr(0,5) 抛 "Object doesn't support property or method 'substr'"
+          # （configure.js:3067），configure.bat 却仍返回 0，Makefile 不生成。
+          # 只给 cl.exe 加精确兜底：拿工作流导出的真实版本（19.16.27054.0 built by: cloudtest）
+          # 补进 version，后续原有的正则照常返回字符串；link.exe 仍走上面的 link 兜底，不受影响。
+          $pbOld = 'var version = execute(command + ''" 2>&1"'');'
+          $pbNew = @(
+            'var version = execute(command + ''" 2>&1"'');',
+            "`t/* patched: cl.exe banner 探测不到时用 PHP74_CL_VERSION 兜底，避免 .substr 崩溃 */",
+            "`tif (!version.match(/[0-9]+\.[0-9]+\.[0-9]+/)) {",
+            "`t`tvar fb = WshShell.Environment(`"PROCESS`").Item(`"PHP74_CL_VERSION`");",
+            "`t`tif (/cl\.exe`$/.test(EXE) && fb && fb.match(/^([0-9]+\.[0-9]+\.[0-9]+)/)) {",
+            "`t`t`tversion = RegExp.`$1;",
+            "`t`t}",
+            "`t}"
+          ) -join "`r`n"
+          $ct = [System.IO.File]::ReadAllText($cu)
+          if ($ct.Contains($pbOld)) {
+            [System.IO.File]::WriteAllText($cu, $ct.Replace($pbOld, $pbNew))
+            Write-Host "confutils.js: probe_binary(cl.exe) 加了 PHP74_CL_VERSION 精确兜底"
+          } else {
+            throw "confutils.js 里没找到 probe_binary 的 execute 行，PHP 构建脚本可能变了"
           }
 
           "PHP_SRC=$src" >> $env:GITHUB_ENV
@@ -1176,11 +1202,24 @@ jobs:
           $env:PHP_SDK_ARCH = "x64"
           $env:PHP_SDK_OS_ARCH = "x64"
           $env:PHP_SDK_VC_TOOLSET_VER = "14.16.27054"
-          # VC15 19.16.27054 编 7.4 时内联优化会触发 C1001 内部编译器错误：
-          # 官方 vc15 重建用的规避是 /O2 /Ob0 /d2SSAOptimizer-（_CL_ 由 cl.exe 自动并入命令行）。
-          $env:_CL_ = "/d2SSAOptimizer- /O2 /Ob0"
-          Write-Host "_CL_ = $env:_CL_"
+          # VC15 19.16.27054 编 7.4 时内联优化会触发 C1001 内部编译器错误，官方 vc15 重建用的
+          # 规避是 /O2 /Ob0 /d2SSAOptimizer-（由 cl.exe 从 _CL_ 自动并入命令行）。
+          # 但 _CL_ 只在真正编译（nmake）时才设：configure 阶段设它会干扰 confutils.js 的
+          # probe_binary() 探 cl.exe 版本（r28 就因此在 configure.js:3067 抛 substr 崩溃）。
+          Remove-Item Env:_CL_ -ErrorAction SilentlyContinue
           Write-Host "cl: $((Get-Command cl.exe).Source)"
+
+          # 显式复现一次 probe_binary 的探测形式，configure 之前就能分清是 cl.exe 起不来
+          # 还是 JScript 的 StdOut 捕获问题，不再让 configure 半途崩掉只留一行 JS runtime error。
+          # cl.exe 无源文件时退出码非 0，别让 ErrorActionPreference=Stop 把它当 terminating error
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          $clProbe = (& cmd /c "cl.exe 2>&1" | Out-String)
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+          if ($clProbe -notmatch '19\.16\.27054') {
+            throw "cl.exe 版本探测失败（configure 的 probe_binary 也会拿到 0）: $clProbe"
+          }
+          Write-Host "cl.exe probe: $((($clProbe -split "`r?`n")[0]).Trim())"
           if (-not (Get-Command nmake.exe -ErrorAction SilentlyContinue)) { throw "nmake 不在 PATH" }
 
           # configure 还要 sed（PATH_PROG('sed') 是硬性 ERROR），Git for Windows 自带。
@@ -1296,6 +1335,9 @@ jobs:
               Write-Host "Makefile: 无 /d2FuncCache1"
             }
 
+            # C1001 规避从 r29 起只在这里生效（configure 阶段不设 _CL_，见上文工具链环境段）。
+            $env:_CL_ = "/d2SSAOptimizer- /O2 /Ob0"
+            Write-Host "nmake 前设 _CL_ = $env:_CL_（VC15 19.16.27054 C1001 规避）"
             & cmd /c "nmake /nologo" 2>&1 | ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) { throw "nmake 失败（exit $LASTEXITCODE）" }
           } finally { Pop-Location }
